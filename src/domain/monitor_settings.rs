@@ -13,6 +13,8 @@ pub struct MonitorSettings {
     mirror: Option<String>,
     #[allow(dead_code)]
     vrr: bool,
+    /// Monitor ausschalten (z.B. zugeklappter Laptop am Dock)
+    disabled: bool,
 }
 
 impl MonitorSettings {
@@ -33,11 +35,7 @@ impl MonitorSettings {
 
     pub fn new(monitor: &Monitor, best_mode: MonitorMode) -> Self {
         // For now, I only put it in for my laptop screen, I may update this in the future
-        let bitdepth = if monitor.name() == "eDP-1" {
-            Some(10)
-        } else {
-            None
-        };
+        let bitdepth = if monitor.is_laptop() { Some(10) } else { None };
         Self {
             mirror: None,
             mode: monitor.monitor_resolution_and_speed_string(best_mode),
@@ -47,11 +45,16 @@ impl MonitorSettings {
             position: "0x0".to_owned(),
             transform: 0, // No transform for now
             bitdepth,
+            disabled: false,
         }
     }
 
     pub fn set_scale(&mut self, scale: String) {
         self.scale = scale;
+    }
+
+    pub fn disable(&mut self) {
+        self.disabled = true;
     }
 
     pub fn mirror(&mut self, monitor: &Monitor) {
@@ -61,6 +64,16 @@ impl MonitorSettings {
 
 impl Display for MonitorSettings {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        if self.disabled {
+            return writeln!(
+                f,
+                r#"hl.monitor({{
+    output = "{}",
+    disabled = true,
+}})"#,
+                self.output
+            );
+        }
         let bitdepth = self
             .bitdepth
             .map(|bitdepth| format!(r#"bitdepth = {},"#, bitdepth))

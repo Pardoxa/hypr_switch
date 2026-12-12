@@ -31,6 +31,7 @@ struct Cli {
     #[arg(value_enum)]
     mode: Mode,
 
+    /// Nur für mirror: die wievielt-beste gemeinsame Auflösung (1 = beste, Standard)
     #[arg(long, short)]
     aufloesung: Option<NonZeroUsize>,
 
@@ -57,7 +58,8 @@ enum Mode {
 
 fn main() {
     let cli = Cli::parse();
-    let resolution_counter = cli.aufloesung.map(|r| r.get()).unwrap_or_default();
+    // 1-basiert auf der Kommandozeile, 0-basiert intern
+    let resolution_counter = cli.aufloesung.map_or(0, |r| r.get() - 1);
     let config = config::Config::parse_from_config_file();
     match cli.mode {
         Mode::Multi => {
@@ -83,7 +85,13 @@ fn main() {
 /// irgendetwas geschrieben wird.
 fn read_monitors(config: &Config) -> Vec<Monitor> {
     let output = parsing::hyprctl_monitors_all(config);
-    let monitors = parsing::parse_monitors(&output);
+    let (monitors, without_modes): (Vec<_>, Vec<_>) = parsing::parse_monitors(&output)
+        .into_iter()
+        .partition(|m| m.native_mode().is_some());
+    // Z.B. virtuelle Ausgänge (Sunshine, wayvnc): nichts, was man einstellen könnte
+    for monitor in without_modes {
+        eprintln!("Überspringe {} (keine Modi)", monitor.name());
+    }
     if monitors.is_empty() {
         eprintln!("Keine Monitore gefunden. Ausgabe von hyprctl monitors all:\n{output}");
         std::process::exit(1);
@@ -95,8 +103,31 @@ fn read_monitors(config: &Config) -> Vec<Monitor> {
 /// die alle gemeinsam können), Skalierung 1, und alle spiegeln den Laptop
 /// (bzw. den ersten Monitor, falls kein Laptop-Bildschirm da ist).
 fn switch_to_mirror(config: &Config, resolution_counter: usize) {
-    let monitors = read_monitors(config);
-    let best = best_monitor_mode(&monitors, resolution_counter);
+    let all_monitors = read_monitors(config);
+    // Zugeklappten Laptop nicht spiegeln, sondern aus lassen
+    let any_external = all_monitors.iter().any(|m| !m.is_laptop());
+    let (off, monitors): (Vec<_>, Vec<_>) = all_monitors
+        .iter()
+        .partition(|m| m.is_laptop() && laptop_should_be_off(m, any_external));
+    let monitors: Vec<Monitor> = monitors.into_iter().cloned().collect();
+
+    let common = common_modes(&monitors);
+    let Some(&best) = common.get(resolution_counter) else {
+        if common.is_empty() {
+            eprintln!("Die Monitore haben keine gemeinsame Auflösung, spiegeln geht nicht.");
+        } else {
+            eprintln!(
+                "Es gibt nur {} gemeinsame Auflösungen: {}",
+                common.len(),
+                common
+                    .iter()
+                    .map(|m| m.to_string())
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            );
+        }
+        std::process::exit(1);
+    };
 
     let main_monitor = monitors
         .iter()
@@ -117,6 +148,11 @@ fn switch_to_mirror(config: &Config, resolution_counter: usize) {
         }
         writeln!(settings, "{monitor_settings}").unwrap();
     }
+    for monitor in off {
+        let mut monitor_settings = MonitorSettings::new(monitor, best);
+        monitor_settings.disable();
+        writeln!(settings, "{monitor_settings}").unwrap();
+    }
 
     write_workspace_rules(&mut settings, 1);
 
@@ -126,26 +162,66 @@ fn switch_to_mirror(config: &Config, resolution_counter: usize) {
 
 #[derive(Debug, PartialEq, Eq, Clone, Copy)]
 pub enum MonitorType {
+    /// Bekommt Workspaces
     Main,
+    /// Keine eigenen Workspaces (der Laptop neben externen Monitoren)
     Sub,
+    /// Ausgeschaltet (zugeklappter Laptop am Dock)
+    Disabled,
+}
+
+/// Deckel zu? None, wenn das System es nicht verrät (z.B. Desktop).
+fn lid_closed() -> Option<bool> {
+    let entries = std::fs::read_dir("/proc/acpi/button/lid").ok()?;
+    let mut closed = None;
+    for entry in entries.flatten() {
+        let state = std::fs::read_to_string(entry.path().join("state")).ok()?;
+        closed = Some(closed.unwrap_or(false) || state.contains("closed"));
+    }
+    closed
+}
+
+/// Soll der Laptop-Bildschirm aus bleiben? Nur wenn externe Monitore da sind
+/// (sonst wäre alles schwarz) und der Deckel zu ist. Verrät das System den
+/// Deckel nicht, bleibt es, wie es ist: ausgeschaltet bleibt ausgeschaltet.
+///
+/// Direkt den Deckel zu fragen ist wichtig: sonst bliebe der Laptop nach dem
+/// Aufklappen dauerhaft aus, weil jede neue Config ihn wieder ausschaltet.
+pub fn laptop_should_be_off(laptop: &Monitor, any_external: bool) -> bool {
+    any_external && lid_closed().unwrap_or_else(|| laptop.disabled())
 }
 
 /// all_monitors: Monitors in order from left to right.
 /// main_monitors: Which of the monitors are main monitors?
 pub fn write_monitor_configs(all_monitors: &mut [(Monitor, MonitorType)], config: &Config) {
+    let file = std::fs::File::create(TMP_CURRENT_CONF.deref()).unwrap();
+    let mut settings = BufWriter::new(file);
+    render_monitor_configs(&mut settings, all_monitors, config);
+    drop(settings);
+    std::fs::rename(TMP_CURRENT_CONF.deref(), CURRENT_CONF.deref()).unwrap();
+}
+
+/// Schreibt Monitore, Workspace-Regeln und Keybinds (ohne Dateien anzufassen)
+fn render_monitor_configs(
+    settings: &mut impl Write,
+    all_monitors: &mut [(Monitor, MonitorType)],
+    config: &Config,
+) {
     if config.ignore_monitor_type {
         all_monitors
             .iter_mut()
+            .filter(|(_, monitor_type)| *monitor_type == MonitorType::Sub)
             .for_each(|(_, monitor_type)| *monitor_type = MonitorType::Main);
     }
 
-    // Wenn wir nur einen Monitor haben, dann ist der main :)
-    // Auch wenn ich hier gegen Programmierprinzipien verstoße mit dem mut, mir egal :D
-    if all_monitors.len() == 1 {
-        all_monitors[0].1 = MonitorType::Main;
+    // Wenn wir nur einen aktiven Monitor haben, dann ist der main :)
+    let mut active = all_monitors
+        .iter_mut()
+        .filter(|(_, monitor_type)| *monitor_type != MonitorType::Disabled);
+    if let (Some(only), None) = (active.next(), active.next()) {
+        only.1 = MonitorType::Main;
     }
-    let file = std::fs::File::create(TMP_CURRENT_CONF.deref()).unwrap();
-    let mut settings = BufWriter::new(file);
+
     let mut offset = 0;
     let mut main_monitor_counter = 0;
 
@@ -160,10 +236,18 @@ pub fn write_monitor_configs(all_monitors: &mut [(Monitor, MonitorType)], config
     writeln!(settings, "}}\n").unwrap();
 
     for (monitor, r#type) in all_monitors {
-        let mode = monitor.modes().last().unwrap();
+        // read_monitors lässt nur Monitore mit Modi durch
+        let mode = monitor.native_mode().expect("monitor has modes");
+        let mut monitor_settings = MonitorSettings::new(monitor, mode);
+        if *r#type == MonitorType::Disabled {
+            monitor_settings.disable();
+            writeln!(settings, "{monitor_settings}").unwrap();
+            continue;
+        }
+        // Skalierung hängt am Panel, nicht daran, ob es Workspaces bekommt:
+        // auch allein bleibt der Laptop bei Scale 2
         let mut offset_denominator = 1;
-        let mut monitor_settings = MonitorSettings::new(monitor, *mode);
-        if *r#type == MonitorType::Sub {
+        if monitor.is_laptop() {
             monitor_settings.set_scale("2".to_owned());
             offset_denominator = 2;
         }
@@ -173,16 +257,16 @@ pub fn write_monitor_configs(all_monitors: &mut [(Monitor, MonitorType)], config
         writeln!(settings, "{monitor_settings}").unwrap();
     }
 
-    write_workspace_rules(&mut settings, main_monitor_counter);
-
-    drop(settings);
-    std::fs::rename(TMP_CURRENT_CONF.deref(), CURRENT_CONF.deref()).unwrap();
+    write_workspace_rules(settings, main_monitor_counter);
 }
 
 /// Workspace-Regeln, Keybinds und Wallpaper-Binds für die ersten
 /// `main_monitor_counter` Einträge aus `monitor_list`
 fn write_workspace_rules(settings: &mut impl Write, main_monitor_counter: usize) {
-    let (usual_part_size, ranges) = split_range(1..=10, main_monitor_counter);
+    if main_monitor_counter == 0 {
+        return;
+    }
+    let ranges = split_range(1..=10, main_monitor_counter);
 
     let mut moving_settings = String::new();
     let mut wallpaper_settings = String::new();
@@ -199,23 +283,14 @@ fn write_workspace_rules(settings: &mut impl Write, main_monitor_counter: usize)
         writeln!(settings, "-- Workspace rules for monitor {monitor_idx}").unwrap();
 
         let mut first = true;
-        let mut first_1 = true;
+        let range_start = *range.start();
         for workspace_idx in range {
             //
             //
             {
                 let normal_key = workspace_idx % 10;
-                let mut alt_key = workspace_idx % usual_part_size;
-                if alt_key == 0 {
-                    alt_key = usual_part_size;
-                }
-                if alt_key == 1 {
-                    if first_1 {
-                        first_1 = false;
-                    } else {
-                        alt_key += usual_part_size;
-                    }
-                }
+                // ALT+k: k-ter Workspace dieses Monitors (alle Monitore gleichzeitig)
+                let alt_key = workspace_idx - range_start + 1;
                 let alt_key_with_modulo = alt_key % 10;
                 use std::fmt::Write;
                 writeln!(
@@ -268,7 +343,7 @@ fn write_workspace_rules(settings: &mut impl Write, main_monitor_counter: usize)
 fn split_range(
     range: RangeInclusive<usize>,
     parts: usize,
-) -> (usize, impl Iterator<Item = RangeInclusive<usize>>) {
+) -> impl Iterator<Item = RangeInclusive<usize>> {
     let start = *range.start();
     let end = *range.end();
 
@@ -278,21 +353,18 @@ fn split_range(
 
     let mut current = start;
 
-    (
-        size,
-        (1..=parts).map(move |index| {
-            let current_size = if index == parts {
-                size + remainder
-            } else {
-                size
-            };
+    (1..=parts).map(move |index| {
+        let current_size = if index == parts {
+            size + remainder
+        } else {
+            size
+        };
 
-            let range_end = current + current_size - 1;
-            let range = current..=range_end;
-            current = range_end + 1;
-            range
-        }),
-    )
+        // Bei mehr Teilen als Workspaces bleiben die vorderen leer (start..=start-1)
+        let range = current..=current + current_size - 1;
+        current += current_size;
+        range
+    })
 }
 
 #[derive(Clone, Copy, clap::ValueEnum)]
@@ -339,7 +411,13 @@ pub fn switch_to_multi(
         monitors.reverse();
     }
 
-    if let Some(laptop) = laptop {
+    if let Some((laptop, _)) = laptop {
+        let r#type = if laptop_should_be_off(&laptop, !monitors.is_empty()) {
+            MonitorType::Disabled
+        } else {
+            MonitorType::Sub
+        };
+        let laptop = (laptop, r#type);
         let position = match laptop_direction {
             Some(Direction::Left) => 0,
             Some(Direction::Right) => monitors.len(),
@@ -359,30 +437,15 @@ pub fn switch_to_multi(
         .collect()
 }
 
-fn best_monitor_mode(monitors: &[Monitor], nth: usize) -> MonitorMode {
-    let set = if monitors.len() > 1 {
-        let (first_2, rest) = monitors.split_at(2);
-
-        let mut set: BTreeSet<_> = first_2[0]
-            .modes()
-            .intersection(first_2[1].modes())
-            .cloned()
-            .collect();
-
-        for other in rest {
-            set = set.intersection(other.modes()).cloned().collect();
-        }
-        set
-    } else {
-        // ich ignoriere den Fall das 0 Monitore da sind, wir sollten immer mindestens 1 monitor haben
-        // und da wir returned hätten, wenn wir genau 1 monitor haben,
-        // gehe ich von mindestens 2 aus
-        monitors[0].modes().clone()
-    };
-
-    dbg!(&set);
-
-    set.into_iter().rev().nth(nth).unwrap()
+/// Gemeinsame Modi aller Monitore, beste zuerst (nach Fläche, dann Breite).
+fn common_modes(monitors: &[Monitor]) -> Vec<MonitorMode> {
+    let mut common: BTreeSet<MonitorMode> = monitors[0].modes().clone();
+    for other in &monitors[1..] {
+        common = common.intersection(other.modes()).copied().collect();
+    }
+    let mut common: Vec<_> = common.into_iter().collect();
+    common.sort_by_key(|m| std::cmp::Reverse((u32::from(m.x) * u32::from(m.y), m.x)));
+    common
 }
 
 #[cfg(test)]
@@ -444,8 +507,90 @@ mod tests {
 	availableModes: 1920x1200@120.00Hz 1920x1080@120.00Hz 1600x1200@120.00Hz 1680x1050@120.00Hz 1280x1024@120.00Hz 1440x900@120.00Hz 1280x800@120.00Hz 1280x720@120.00Hz 1024x768@120.00Hz 800x600@120.00Hz 640x480@120.00Hz";
 
         let monitors = parse_monitors(monitor_str);
-        dbg!(&monitors);
-        let best = best_monitor_mode(&monitors, 0);
-        println!("{best}");
+        // Beide können 1920x1200, eDP-1 zusätzlich mehr
+        assert_eq!(common_modes(&monitors)[0].to_string(), "1920x1200");
+    }
+
+    fn monitors(s: &str) -> Vec<(Monitor, MonitorType)> {
+        parse_monitors(s)
+            .into_iter()
+            .map(|m| {
+                let t = if m.is_laptop() {
+                    MonitorType::Sub
+                } else {
+                    MonitorType::Main
+                };
+                (m, t)
+            })
+            .collect()
+    }
+
+    fn render(monitors: &mut [(Monitor, MonitorType)]) -> String {
+        let mut out = Vec::new();
+        render_monitor_configs(&mut out, monitors, &Config::default());
+        String::from_utf8(out).unwrap()
+    }
+
+    const LAPTOP: &str = "Monitor eDP-1 (ID 0):
+\t2880x1800@120.00000 at 0x0
+\tavailableModes: 2880x1800@60.01Hz 2880x1800@120.00Hz";
+
+    #[test]
+    fn laptop_alone_keeps_scale_2_and_highest_rate() {
+        let config = render(&mut monitors(LAPTOP));
+        assert!(config.contains(r#"scale = "2""#), "{config}");
+        assert!(config.contains("2880x1800@120.00Hz"), "{config}");
+        // allein bekommt er die Workspaces
+        assert!(config.contains("\t\"eDP-1\","), "{config}");
+    }
+
+    #[test]
+    fn disabled_monitor_is_written_as_disabled() {
+        let mut monitors = monitors(&format!(
+            "{LAPTOP}\nMonitor DP-5 (ID 1):\n\t2560x1440@60.00000 at 0x0\n\tavailableModes: 2560x1440@60.00Hz"
+        ));
+        monitors[0].1 = MonitorType::Disabled;
+        let config = render(&mut monitors);
+        assert!(config.contains("disabled = true"), "{config}");
+        // DP-5 rückt ganz nach links, der Laptop bekommt keine Workspaces
+        assert!(config.contains(r#"position = "0x0""#), "{config}");
+        assert!(!config.contains("\t\"eDP-1\","), "{config}");
+    }
+
+    #[test]
+    fn alt_keys_are_position_within_monitor() {
+        for parts in 1..=12 {
+            let mut out = Vec::new();
+            write_workspace_rules(&mut out, parts);
+            let out = String::from_utf8(out).unwrap();
+            // Pro Monitor muss jede ALT-Taste höchstens einmal vorkommen
+            for block in out.split("-- Moving for monitor").skip(1) {
+                let block = block.split("-- Wallpaper").next().unwrap();
+                let mut keys: Vec<&str> = block
+                    .lines()
+                    .filter(|l| l.contains("\" + ALT + "))
+                    .collect();
+                let len = keys.len();
+                keys.sort();
+                keys.dedup();
+                assert_eq!(keys.len(), len, "parts={parts}\n{block}");
+            }
+        }
+        // 4 Monitore: 1-2, 3-4, 5-6, 7-10 -> letzter hat ALT+1..4
+        let mut out = Vec::new();
+        write_workspace_rules(&mut out, 4);
+        let out = String::from_utf8(out).unwrap();
+        assert!(
+            out.contains(r#"ALT + 4", hl.dsp.focus({ workspace = "10" })"#),
+            "{out}"
+        );
+    }
+
+    #[test]
+    fn no_common_mode_for_mirror() {
+        let monitors = parse_monitors(&format!(
+            "{LAPTOP}\nMonitor DP-5 (ID 1):\n\tavailableModes: 2560x1440@60.00Hz"
+        ));
+        assert!(common_modes(&monitors).is_empty());
     }
 }

@@ -2,8 +2,11 @@ use std::fmt::Display;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub struct MonitorSpeed {
-    pub speed_low: u16,
+    // Reihenfolge wichtig: derive(Ord) vergleicht die Felder von oben nach
+    // unten, die ganzen Hz müssen also vor den Nachkommastellen stehen
     pub speed_high: u16,
+    /// Nachkommastellen in Hundertsteln (60.5 Hz -> 50)
+    pub speed_low: u16,
 }
 
 impl Display for MonitorSpeed {

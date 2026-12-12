@@ -1,7 +1,7 @@
 use super::*;
 use std::collections::{BTreeMap, BTreeSet};
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct Monitor {
     name: String,
     vrr: bool,
@@ -11,9 +11,13 @@ pub struct Monitor {
     position_x: Option<i64>,
     /// "description" aus hyprctl (Hersteller, Modell, Seriennummer)
     description: String,
+    /// Erster Eintrag aus availableModes: der bevorzugte (native) Modus
+    preferred_mode: Option<MonitorMode>,
+    disabled: bool,
 }
 
 impl Monitor {
+    #[allow(clippy::too_many_arguments)]
     pub fn new(
         name: String,
         vrr: bool,
@@ -21,6 +25,8 @@ impl Monitor {
         speed_map: BTreeMap<MonitorMode, BTreeSet<MonitorSpeed>>,
         position_x: Option<i64>,
         description: String,
+        preferred_mode: Option<MonitorMode>,
+        disabled: bool,
     ) -> Self {
         Self {
             name,
@@ -29,7 +35,23 @@ impl Monitor {
             modes,
             position_x,
             description,
+            preferred_mode,
+            disabled,
         }
+    }
+
+    /// Auflösung, mit der der Monitor betrieben wird: die native (von Hyprland
+    /// als erste gelistete), nicht die mit dem größten x. Sonst bekäme z.B. ein
+    /// 1920x1200-Monitor, der auch 2048x1152 anbietet, eine unscharfe Auflösung.
+    /// Die Bildwiederholrate ist dann die höchste für diese Auflösung.
+    pub fn native_mode(&self) -> Option<MonitorMode> {
+        self.preferred_mode
+            .filter(|mode| self.modes.contains(mode))
+            .or_else(|| self.modes.last().copied())
+    }
+
+    pub fn disabled(&self) -> bool {
+        self.disabled
     }
 
     /// Identifiziert den physischen Monitor unabhängig vom Anschluss (Port-Namen
@@ -57,8 +79,12 @@ impl Monitor {
         &self.name
     }
 
+    /// Eingebautes Panel: eDP-1, aber auch eDP-2 (Hybrid-/MUX-Laptops) sowie
+    /// ältere (LVDS) und Tablet-Panels (DSI)
     pub fn is_laptop(&self) -> bool {
-        self.name() == "eDP-1"
+        ["eDP-", "LVDS-", "DSI-"]
+            .iter()
+            .any(|prefix| self.name.starts_with(prefix))
     }
 
     pub fn vrr(&self) -> bool {

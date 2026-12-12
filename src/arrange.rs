@@ -31,6 +31,8 @@ fn labels_string(labels: impl Iterator<Item = char>) -> String {
 struct Entry {
     label: char,
     monitor: Monitor,
+    /// Bleibt ausgeschaltet (zugeklappter Laptop am Dock)
+    off: bool,
 }
 
 impl Entry {
@@ -42,8 +44,7 @@ impl Entry {
     fn logical_width(&self) -> u32 {
         let width = self
             .monitor
-            .modes()
-            .last()
+            .native_mode()
             .map_or(1920, |mode| u32::from(mode.x));
         if self.is_laptop() { width / 2 } else { width }
     }
@@ -89,6 +90,11 @@ pub fn run(config: &Config, reverse: bool, direction: Option<Direction>) {
         .then(|| crate::switch_to_multi(config, reverse, direction, 0));
 
     let mut app = App::new(monitors, start_order.as_deref(), reverse);
+    // Zugeklappten Laptop nicht einschalten, sondern aus lassen und anzeigen
+    let any_external = app.entries.iter().any(|e| !e.is_laptop());
+    for entry in app.entries.iter_mut().filter(|e| e.is_laptop()) {
+        entry.off = crate::laptop_should_be_off(&entry.monitor, any_external);
+    }
 
     let mut terminal = ratatui::init();
     // Erst nach ratatui::init, das selbst einen Panic-Hook setzt: Panics im
@@ -120,19 +126,29 @@ impl App {
     /// `start_order`: Namen von links nach rechts, falls gerade eine Startanordnung
     /// angewendet wurde. Sonst gilt, wie es laut `hyprctl` auf dem Bildschirm steht.
     fn new(monitors: Vec<Monitor>, start_order: Option<&[String]>, reverse: bool) -> Self {
-        let (mut laptops, mut externals): (Vec<_>, Vec<_>) =
+        let (laptops, mut externals): (Vec<_>, Vec<_>) =
             monitors.into_iter().partition(|m| m.is_laptop());
+        // Wie in switch_to_multi: nur das erste Panel ist "der Laptop", weitere
+        // (z.B. zwei Panels) werden wie externe Monitore behandelt
+        let mut laptops = laptops.into_iter();
+        let laptop = laptops.next();
+        externals.extend(laptops);
         order::sort_externals(&mut externals);
 
         let mut entries: Vec<Entry> = externals
             .into_iter()
             .zip('1'..='9')
-            .map(|(monitor, label)| Entry { label, monitor })
+            .map(|(monitor, label)| Entry {
+                label,
+                monitor,
+                off: false,
+            })
             .collect();
-        if let Some(laptop) = laptops.pop() {
+        if let Some(laptop) = laptop {
             entries.push(Entry {
                 label: LAPTOP_LABEL,
                 monitor: laptop,
+                off: false,
             });
         }
 
@@ -389,15 +405,16 @@ impl App {
 
             let mode = entry
                 .monitor
-                .modes()
-                .last()
+                .native_mode()
                 .map(|m| m.to_string())
                 .unwrap_or_default();
             let mut lines = vec![
                 Line::from(entry.monitor.name().bold()),
                 Line::from(mode.dim()),
             ];
-            if !entry.is_laptop() {
+            if entry.off {
+                lines.push(Line::from("aus (Deckel zu)".yellow()));
+            } else if !entry.is_laptop() {
                 lines.push(Line::from(entry.monitor.identity().dim()));
             }
             let paragraph = Paragraph::new(lines)
@@ -443,10 +460,10 @@ impl App {
             .entries
             .into_iter()
             .map(|e| {
-                let r#type = if e.is_laptop() {
-                    MonitorType::Sub
-                } else {
-                    MonitorType::Main
+                let r#type = match (e.is_laptop(), e.off) {
+                    (true, true) => MonitorType::Disabled,
+                    (true, false) => MonitorType::Sub,
+                    (false, _) => MonitorType::Main,
                 };
                 (e.monitor, r#type)
             })

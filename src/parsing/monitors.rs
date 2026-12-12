@@ -17,17 +17,18 @@ pub fn parse_monitors(to_parse: &str) -> Vec<Monitor> {
 
     let monitors: Vec<_> = monitors
         .map(|monitor| {
-            let (monitor_name, rest) = monitor.split_once(" ").unwrap();
+            let (monitor_name, rest) = monitor.split_once(' ').unwrap_or((monitor, ""));
             let mut vrr = false;
             let mut modes: BTreeSet<MonitorMode> = BTreeSet::new();
             let mut speed_map = BTreeMap::new();
             let mut position_x = None;
             let mut disabled = false;
             let mut description = String::new();
+            let mut preferred_mode = None;
             for (i, line) in rest.lines().enumerate() {
                 let line = line.trim_start();
                 // Zweite Zeile: "2560x1440@144.00200 at 0x0"
-                if i == 1 {
+                if i == 1 && line.contains(" at ") {
                     position_x = line
                         .split_once(" at ")
                         .and_then(|(_, pos)| pos.split_once('x'))
@@ -47,8 +48,12 @@ pub fn parse_monitors(to_parse: &str) -> Vec<Monitor> {
                     continue;
                 }
                 if let Some(available_modes) = line.strip_prefix("availableModes: ") {
-                    for mode in available_modes.split_ascii_whitespace() {
-                        let (mode, speed) = monitor_mode_and_speed(mode);
+                    // Unverständliche Modi überspringen statt abzustürzen
+                    for (mode, speed) in available_modes
+                        .split_ascii_whitespace()
+                        .filter_map(monitor_mode_and_speed)
+                    {
+                        preferred_mode.get_or_insert(mode);
                         modes.insert(mode);
 
                         speed_map
@@ -66,34 +71,76 @@ pub fn parse_monitors(to_parse: &str) -> Vec<Monitor> {
                 speed_map,
                 position_x.filter(|_| !disabled),
                 description,
+                preferred_mode,
+                disabled,
             )
         })
         .collect();
     monitors
 }
 
-fn monitor_mode_and_speed(s: &str) -> (MonitorMode, MonitorSpeed) {
-    let (x, rest) = s.split_once('x').unwrap();
-    let (y, rest) = rest.split_once('@').unwrap();
+/// "2560x1440@59.97Hz" -> Modus und Rate. Auch "60Hz" und "59.9Hz" (= 59.90).
+fn monitor_mode_and_speed(s: &str) -> Option<(MonitorMode, MonitorSpeed)> {
+    let (x, rest) = s.split_once('x')?;
+    let (y, rest) = rest.split_once('@')?;
+    let speed = rest.strip_suffix("Hz").unwrap_or(rest);
+    let (speed_high, speed_low) = speed.split_once('.').unwrap_or((speed, "0"));
+    // Auf genau zwei Nachkommastellen bringen: "9" -> 90, "975" -> 97
+    let speed_low: String = speed_low
+        .chars()
+        .chain(std::iter::repeat('0'))
+        .take(2)
+        .collect();
 
-    let (speed_high, rest) = rest.split_once('.').unwrap();
-    let speed_low = rest.strip_suffix("Hz").unwrap();
-
-    (
+    Some((
         MonitorMode {
-            x: x.parse().unwrap(),
-            y: y.parse().unwrap(),
+            x: x.parse().ok()?,
+            y: y.parse().ok()?,
         },
         MonitorSpeed {
-            speed_high: speed_high.parse().unwrap(),
-            speed_low: speed_low.parse().unwrap(),
+            speed_high: speed_high.parse().ok()?,
+            speed_low: speed_low.parse().ok()?,
         },
-    )
+    ))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn parses_speeds() {
+        let speed = |s: &str| monitor_mode_and_speed(s).unwrap().1.to_string();
+        assert_eq!(speed("2560x1440@59.97Hz"), "59.97");
+        assert_eq!(speed("1920x1080@60Hz"), "60.00");
+        assert_eq!(speed("1920x1080@59.9Hz"), "59.90");
+        assert!(monitor_mode_and_speed("kaputt").is_none());
+    }
+
+    #[test]
+    fn picks_native_mode_and_highest_rate() {
+        // Wie DP-2 am Desktop: native 2560x1440 zuerst (mit 59.97), dazu 144 Hz
+        // und ein breiterer, aber nicht nativer Modus
+        let monitors = parse_monitors(
+            "Monitor DP-2 (ID 0):
+\t2560x1440@144.00200 at 0x0
+\tavailableModes: 2560x1440@59.97Hz 2560x1440@144.00Hz 2560x1440@120.00Hz 3840x1080@60.00Hz 2048x1152@60.00Hz",
+        );
+        let mode = monitors[0].native_mode().unwrap();
+        assert_eq!(mode.to_string(), "2560x1440");
+        assert_eq!(
+            monitors[0].monitor_resolution_and_speed_string(mode),
+            "2560x1440@144.00Hz"
+        );
+    }
+
+    #[test]
+    fn laptop_panels() {
+        let monitors =
+            parse_monitors("Monitor eDP-2 (ID 0):\nMonitor DSI-1 (ID 1):\nMonitor DP-1 (ID 2):");
+        let laptops: Vec<_> = monitors.iter().map(|m| m.is_laptop()).collect();
+        assert_eq!(laptops, vec![true, true, false]);
+    }
 
     #[test]
     fn monitor_in_description_does_not_split() {
