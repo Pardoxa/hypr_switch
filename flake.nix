@@ -14,7 +14,7 @@
     fenixLib = fenix.packages."x86_64-linux";
     rustToolchain = fenixLib.fromToolchainFile {
       file = ./rust-toolchain.toml;
-      sha256 = "sha256-+xUr6Al1wZSqX8aEsq7DpuFOK4Ve/i+qTl+K5uWQ9GM=";
+      sha256 = "sha256-W3A3rtdDaQW5yOvFr5JVTfngRUCKKUqPCPIW/3aH0nM=";
     };
     runtimeDeps = with pkgs; [
 
