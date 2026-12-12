@@ -1,15 +1,17 @@
 use clap::{Parser, ValueEnum};
 use std::collections::BTreeSet;
-use std::io::{BufWriter, Read, Write};
+use std::io::{BufWriter, Write};
 use std::num::NonZeroUsize;
 use std::ops::Deref;
 use std::ops::RangeInclusive;
 use std::path::PathBuf;
 use std::sync::LazyLock;
 
+mod arrange;
 mod config;
 mod domain;
 mod order;
+mod overlay;
 mod parsing;
 use domain::*;
 
@@ -21,9 +23,8 @@ static CURRENT_CONF: LazyLock<PathBuf> =
     LazyLock::new(|| CONFIG_DIR.join("hypr").join("current_conf.lua"));
 static TMP_CURRENT_CONF: LazyLock<PathBuf> =
     LazyLock::new(|| CURRENT_CONF.with_added_extension("tmp"));
-const LAPTOP_CONF: &str = "/home/yannick/.config/hypr/laptop_hypr.conf";
 
-/// Simple CLI to choose between "arbeit" or "laptop"
+/// Simple CLI to configure the monitors (multi, next, prev or mirror)
 #[derive(Parser)]
 #[command(author, version, about)]
 struct Cli {
@@ -36,8 +37,10 @@ struct Cli {
     #[arg(long, short)]
     reverse: bool,
 
-    #[arg(long, value_enum, default_value_t = Direction::Right)]
-    direction: Direction,
+    /// Wo der Laptop steht. Ohne Angabe: die mit `arrange` gespeicherte Stelle,
+    /// sonst rechts.
+    #[arg(long, value_enum)]
+    direction: Option<Direction>,
 }
 
 #[derive(ValueEnum, Clone)]
@@ -47,7 +50,8 @@ enum Mode {
     Next,
     /// Wie multi, aber schaltet die externen Monitore eine Anordnung zurück
     Prev,
-    Laptop,
+    /// Interaktiv anordnen: zeigt die aktuelle Anordnung und speichert die neue
+    Arrange,
     Mirror,
 }
 
@@ -65,8 +69,8 @@ fn main() {
         Mode::Prev => {
             switch_to_multi(&config, cli.reverse, cli.direction, -1);
         }
-        Mode::Laptop => {
-            switch_to_laptop();
+        Mode::Arrange => {
+            arrange::run(&config, cli.reverse, cli.direction);
         }
         Mode::Mirror => {
             switch_to_mirror(&config, resolution_counter);
@@ -74,26 +78,24 @@ fn main() {
     }
 }
 
-fn switch_to_laptop() {
-    let path = std::fs::read_link(LAPTOP_CONF).unwrap();
-    let mut reader = std::fs::File::open(path).unwrap();
-    let mut buf = Vec::new();
-    let _success = reader.read_to_end(&mut buf).unwrap();
-    let mut file = std::fs::OpenOptions::new()
-        .create(true)
-        .truncate(true)
-        .write(true)
-        .open(TMP_CURRENT_CONF.deref())
-        .unwrap();
-    file.write_all(&buf).unwrap();
-    std::fs::rename(TMP_CURRENT_CONF.deref(), CURRENT_CONF.deref()).unwrap();
+/// Liest die Monitore aus `hyprctl monitors all`. Kommt keiner zurück (z.B.
+/// weil hyprctl nur eine Fehlermeldung liefert), mit Meldung abbrechen, bevor
+/// irgendetwas geschrieben wird.
+fn read_monitors(config: &Config) -> Vec<Monitor> {
+    let output = parsing::hyprctl_monitors_all(config);
+    let monitors = parsing::parse_monitors(&output);
+    if monitors.is_empty() {
+        eprintln!("Keine Monitore gefunden. Ausgabe von hyprctl monitors all:\n{output}");
+        std::process::exit(1);
+    }
+    monitors
 }
 
 /// Alle Monitore zeigen exakt das gleiche Bild: gleiche Auflösung (die beste,
 /// die alle gemeinsam können), Skalierung 1, und alle spiegeln den Laptop
 /// (bzw. den ersten Monitor, falls kein Laptop-Bildschirm da ist).
 fn switch_to_mirror(config: &Config, resolution_counter: usize) {
-    let monitors = parsing::parse_monitors(&parsing::hyprctl_monitors_all(config));
+    let monitors = read_monitors(config);
     let best = best_monitor_mode(&monitors, resolution_counter);
 
     let main_monitor = monitors
@@ -142,7 +144,7 @@ pub fn write_monitor_configs(all_monitors: &mut [(Monitor, MonitorType)], config
     if all_monitors.len() == 1 {
         all_monitors[0].1 = MonitorType::Main;
     }
-    let file = std::fs::File::create_new(TMP_CURRENT_CONF.deref()).unwrap();
+    let file = std::fs::File::create(TMP_CURRENT_CONF.deref()).unwrap();
     let mut settings = BufWriter::new(file);
     let mut offset = 0;
     let mut main_monitor_counter = 0;
@@ -302,11 +304,10 @@ pub enum Direction {
 pub fn switch_to_multi(
     config: &Config,
     reverse_main_monitor_order: bool,
-    laptop_direction: Direction,
+    laptop_direction: Option<Direction>,
     order_step: isize,
-) {
-    let monitors = parsing::hyprctl_monitors_all(config);
-    let mut monitors: Vec<_> = parsing::parse_monitors(&monitors)
+) -> Vec<String> {
+    let mut monitors: Vec<_> = read_monitors(config)
         .into_iter()
         .map(|monitor| {
             let r#type = if monitor.is_laptop() {
@@ -321,35 +322,41 @@ pub fn switch_to_multi(
     // Now correct ordering of monitors:
 
     // First remove laptop
-    let laptop_index = monitors
+    let laptop = monitors
         .iter()
         .position(|(_, r#type)| *r#type == MonitorType::Sub)
-        .unwrap();
-    let laptop = monitors.remove(laptop_index);
+        .map(|laptop_index| monitors.remove(laptop_index));
 
-    let externals = monitors.into_iter().map(|(monitor, _)| monitor).collect();
-    let mut monitors: Vec<_> = order::apply_stored_order(externals, order_step)
-        .into_iter()
-        .map(|monitor| (monitor, MonitorType::Main))
-        .collect();
+    let externals: Vec<_> = monitors.into_iter().map(|(monitor, _)| monitor).collect();
+    let stored_laptop_position = order::stored_laptop_position(&externals);
+    let mut monitors: Vec<_> =
+        order::apply_stored_order(externals, order_step, reverse_main_monitor_order)
+            .into_iter()
+            .map(|monitor| (monitor, MonitorType::Main))
+            .collect();
 
     if reverse_main_monitor_order {
         monitors.reverse();
     }
 
-    match laptop_direction {
-        Direction::Left => {
-            monitors.insert(0, laptop);
-        }
-        Direction::Right => {
-            monitors.push(laptop);
-        }
+    if let Some(laptop) = laptop {
+        let position = match laptop_direction {
+            Some(Direction::Left) => 0,
+            Some(Direction::Right) => monitors.len(),
+            None => stored_laptop_position.unwrap_or(monitors.len()),
+        };
+        monitors.insert(position.min(monitors.len()), laptop);
     }
 
-    write_monitor_configs(&mut monitors, &config);
+    write_monitor_configs(&mut monitors, config);
 
     // Hier vielleicht ein command ausführen, damit der Laptop ein Wallpaper hat
     // hyprctl hyprpaper wallpaper "eDP-1, /home/yannick/Pictures/wallpaper/1.png"
+
+    monitors
+        .iter()
+        .map(|(monitor, _)| monitor.name().to_owned())
+        .collect()
 }
 
 fn best_monitor_mode(monitors: &[Monitor], nth: usize) -> MonitorMode {

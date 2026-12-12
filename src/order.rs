@@ -3,12 +3,19 @@ use std::path::PathBuf;
 
 use crate::domain::Monitor;
 
-/// Speichert pro Monitor-Kombination, welche Permutation zuletzt gewählt wurde.
-/// Key: sortierte Namen der externen Monitore, z.B. "DP-1,DP-2,HDMI-A-1"
+/// Speichert pro Monitor-Kombination, welche Permutation zuletzt gewählt wurde
+/// und (optional) an welcher Stelle der Laptop-Bildschirm steht.
+/// Key: sortierte Beschreibungen (Hersteller, Modell, Seriennummer) der externen
+/// Monitore, getrennt durch " | ". So bekommen z.B. Arbeit und Zuhause eigene
+/// Einträge, obwohl die Anschlüsse dort gleich heißen.
 #[derive(serde::Serialize, serde::Deserialize, Default)]
 struct OrderState {
     #[serde(default)]
     orders: BTreeMap<String, usize>,
+    /// Stelle des Laptops in der fertigen Anordnung (0 = ganz links).
+    /// Fehlt der Eintrag, entscheidet `--direction`.
+    #[serde(default)]
+    laptop_positions: BTreeMap<String, usize>,
 }
 
 fn state_path() -> PathBuf {
@@ -32,10 +39,10 @@ fn save_state(state: &OrderState) {
     std::fs::write(path, content).expect("Could not write order state");
 }
 
-fn key(monitors: &[Monitor]) -> String {
-    let mut names: Vec<_> = monitors.iter().map(|m| m.name()).collect();
-    names.sort();
-    names.join(",")
+fn key<'a>(monitors: impl IntoIterator<Item = &'a Monitor>) -> String {
+    let mut ids: Vec<_> = monitors.into_iter().map(|m| m.identity()).collect();
+    ids.sort();
+    ids.join(" | ")
 }
 
 /// Alle Permutationen von 0..n in "plain changes"-Reihenfolge (Steinhaus-Johnson-Trotter):
@@ -62,16 +69,69 @@ fn plain_changes(n: usize) -> Vec<Vec<usize>> {
     out
 }
 
-/// Sortiert die Monitore deterministisch (nach Namen) und wendet dann die
+/// Deterministische Reihenfolge der externen Monitore (nach Beschreibung, dann
+/// Namen). Darauf beziehen sich die gespeicherten Permutationen, und daraus
+/// ergeben sich die Nummern 1, 2, 3, ... in `arrange`.
+pub fn sort_externals(monitors: &mut [Monitor]) {
+    monitors.sort_by(|a, b| (a.identity(), a.name()).cmp(&(b.identity(), b.name())));
+}
+
+/// Gespeicherte Stelle des Laptops für diese externen Monitore.
+pub fn stored_laptop_position(externals: &[Monitor]) -> Option<usize> {
+    load_state().laptop_positions.get(&key(externals)).copied()
+}
+
+/// Speichert eine fest gewählte Anordnung (aus `arrange`).
+/// `sorted_externals`: externe Monitore in der Reihenfolge von [`sort_externals`],
+/// `perm`: ihre neue Reihenfolge als Indizes darin.
+/// `laptop_position`: None, wenn kein Laptop-Bildschirm da ist (dann bleibt die
+/// gespeicherte Stelle erhalten).
+pub fn save_order(sorted_externals: &[&Monitor], perm: &[usize], laptop_position: Option<usize>) {
+    let index = plain_changes(sorted_externals.len())
+        .iter()
+        .position(|p| p == perm)
+        .expect("perm must be a permutation of the externals");
+    let key = key(sorted_externals.iter().copied());
+    let mut state = load_state();
+    state.orders.insert(key.clone(), index);
+    if let Some(laptop_position) = laptop_position {
+        state.laptop_positions.insert(key, laptop_position);
+    }
+    save_state(&state);
+}
+
+/// Ist die Permutation `perm` (über die sortierten `monitors`) gerade
+/// so auf dem Bildschirm zu sehen (von links nach rechts, bei `reversed` von
+/// rechts nach links)? Grundlage ist die x-Position aus `hyprctl monitors all`.
+fn is_currently_shown(monitors: &[Monitor], perm: &[usize], reversed: bool) -> bool {
+    let positions: Option<Vec<i64>> = perm.iter().map(|&i| monitors[i].position_x()).collect();
+    positions.is_some_and(|p| {
+        p.windows(2)
+            .all(|w| if reversed { w[0] > w[1] } else { w[0] < w[1] })
+    })
+}
+
+/// Sortiert die Monitore mit [`sort_externals`] und wendet dann die
 /// gespeicherte Permutation an. `step` verschiebt die gespeicherte Permutation
 /// vorher (z.B. +1 für "next", -1 für "prev") und speichert das Ergebnis.
-pub fn apply_stored_order(mut monitors: Vec<Monitor>, step: isize) -> Vec<Monitor> {
-    monitors.sort_by(|a, b| a.name().cmp(b.name()));
+///
+/// Weitergeschaltet wird aber nur, wenn die gespeicherte Anordnung gerade schon
+/// aktiv ist. Sonst (z.B. direkt nach dem Anstecken der Monitore) wird erst
+/// einmal die gespeicherte, also zuletzt gewählte Anordnung angewendet.
+/// `reversed`: Die Anordnung wird danach umgedreht (`--reverse`).
+pub fn apply_stored_order(mut monitors: Vec<Monitor>, step: isize, reversed: bool) -> Vec<Monitor> {
+    sort_externals(&mut monitors);
 
     let perms = plain_changes(monitors.len());
     let mut state = load_state();
     let key = key(&monitors);
     let current = state.orders.get(&key).copied().unwrap_or(0);
+    let current = current % perms.len();
+    let step = if is_currently_shown(&monitors, &perms[current], reversed) {
+        step
+    } else {
+        0
+    };
     let index = (current as isize + step).rem_euclid(perms.len() as isize) as usize;
 
     if step != 0 {
@@ -86,7 +146,12 @@ pub fn apply_stored_order(mut monitors: Vec<Monitor>, step: isize) -> Vec<Monito
         .collect();
 
     let names: Vec<_> = ordered.iter().map(|m| m.name()).collect();
-    let summary = format!("Anordnung {}/{}: {}", index + 1, perms.len(), names.join(" | "));
+    let summary = format!(
+        "Anordnung {}/{}: {}",
+        index + 1,
+        perms.len(),
+        names.join(" | ")
+    );
     println!("{summary}");
     // Feedback beim Durchtappen per Keybind; Fehler (kein notify-send) sind egal
     let _ = std::process::Command::new("notify-send")
@@ -100,6 +165,29 @@ pub fn apply_stored_order(mut monitors: Vec<Monitor>, step: isize) -> Vec<Monito
 mod tests {
     use super::*;
     use std::collections::BTreeSet;
+
+    #[test]
+    fn detects_currently_shown_order() {
+        let monitors = crate::parsing::parse_monitors(
+            "Monitor DP-2 (ID 0):
+	2560x1440@144.00200 at 2560x0
+	disabled: false
+Monitor HDMI-A-1 (ID 1):
+	2560x1440@144.00200 at 0x0
+	disabled: false
+Monitor DP-3 (ID 2):
+	2560x1440@144.00200 at 0x0
+	disabled: true",
+        );
+        assert_eq!(monitors[0].position_x(), Some(2560));
+        assert!(is_currently_shown(&monitors[..2], &[1, 0], false));
+        assert!(!is_currently_shown(&monitors[..2], &[0, 1], false));
+        // mit --reverse ist es genau andersrum
+        assert!(is_currently_shown(&monitors[..2], &[0, 1], true));
+        assert!(!is_currently_shown(&monitors[..2], &[1, 0], true));
+        // deaktivierter Monitor -> Anordnung ist nicht aktiv
+        assert!(!is_currently_shown(&monitors, &[1, 0, 2], false));
+    }
 
     #[test]
     fn plain_changes_are_complete_and_adjacent() {
