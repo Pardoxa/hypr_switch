@@ -19,10 +19,15 @@ use ratatui::{
 use std::io::IsTerminal;
 use std::ops::Deref;
 
+use crate::domain::{Alignment, Scale, auto_scale};
 use crate::overlay::{self, Overlay};
 use crate::{CURRENT_CONF, Direction, MonitorType, config::Config, domain::Monitor, order};
 
 const LAPTOP_LABEL: char = 'L';
+/// Kleinste Höhe, bei der das TUI noch sinnvoll zeichnet
+const MIN_HEIGHT: u16 = 16;
+/// Kleinste Höhe einer Monitor-Box (Rahmen plus 3 Zeilen)
+const BOX_MIN: u32 = 5;
 
 fn labels_string(labels: impl Iterator<Item = char>) -> String {
     labels.map(String::from).collect::<Vec<_>>().join(" ")
@@ -33,6 +38,10 @@ struct Entry {
     monitor: Monitor,
     /// Bleibt ausgeschaltet (zugeklappter Laptop am Dock)
     off: bool,
+    /// Gewählter Scale (beim Start geladen, gespeichert erst mit Enter)
+    scale: Scale,
+    /// Scale beim Start, zum Vergleich für "geändert"
+    initial_scale: Scale,
 }
 
 impl Entry {
@@ -40,12 +49,21 @@ impl Entry {
         self.label == LAPTOP_LABEL
     }
 
-    /// Breite auf dem Bildschirm in logischen Pixeln (mit dem wirksamen Scale)
-    fn logical_width(&self) -> u32 {
-        self.monitor.native_mode().map_or(1920, |mode| {
-            let (x, y) = (u32::from(mode.x), u32::from(mode.y));
-            order::effective_scale(&self.monitor).logical(x, y).0
-        })
+    /// Native Auflösung in Pixeln
+    fn native_size(&self) -> (u32, u32) {
+        self.monitor
+            .native_mode()
+            .map_or((1920, 1080), |m| (u32::from(m.x), u32::from(m.y)))
+    }
+
+    /// Größe auf dem Bildschirm in logischen Pixeln (mit dem gewählten Scale)
+    fn logical_size(&self) -> (u32, u32) {
+        let (w, h) = self.native_size();
+        self.scale.logical(w, h)
+    }
+
+    fn auto(&self) -> Scale {
+        auto_scale(&self.monitor)
     }
 }
 
@@ -65,6 +83,11 @@ struct App {
     /// `--reverse`: `multi` dreht die gespeicherte Reihenfolge der externen
     /// Monitore um, also muss sie umgedreht gespeichert werden
     reverse: bool,
+    /// Ausrichtung des Monitor-Satzes (gespeichert erst mit Enter)
+    alignment: Alignment,
+    initial_alignment: Alignment,
+    /// "Scale wirkt erst nach Enter" nur einmal zeigen
+    scale_hinted: bool,
 }
 
 enum Outcome {
@@ -88,7 +111,19 @@ pub fn run(config: &Config, reverse: bool, direction: Option<Direction>) {
     let start_order = (!all_configured(&monitors, &configured))
         .then(|| crate::switch_to_multi(config, reverse, direction, 0));
 
-    let mut app = App::new(monitors, start_order.as_deref(), reverse);
+    let externals: Vec<Monitor> = monitors
+        .iter()
+        .filter(|m| !m.is_laptop())
+        .cloned()
+        .collect();
+    let alignment = order::stored_alignment(&externals);
+    let mut app = App::new(
+        monitors,
+        start_order.as_deref(),
+        reverse,
+        alignment,
+        order::stored_scale,
+    );
     // Zugeklappten Laptop nicht einschalten, sondern aus lassen und anzeigen
     let any_external = app.entries.iter().any(|e| !e.is_laptop());
     for entry in app.entries.iter_mut().filter(|e| e.is_laptop()) {
@@ -124,7 +159,14 @@ fn all_configured(monitors: &[Monitor], configured: &str) -> bool {
 impl App {
     /// `start_order`: Namen von links nach rechts, falls gerade eine Startanordnung
     /// angewendet wurde. Sonst gilt, wie es laut `hyprctl` auf dem Bildschirm steht.
-    fn new(monitors: Vec<Monitor>, start_order: Option<&[String]>, reverse: bool) -> Self {
+    /// `stored_scale`: gespeicherter Scale eines Monitors (auch ein unpassender)
+    fn new(
+        monitors: Vec<Monitor>,
+        start_order: Option<&[String]>,
+        reverse: bool,
+        alignment: Alignment,
+        stored_scale: impl Fn(&Monitor) -> Option<Scale>,
+    ) -> Self {
         let (laptops, mut externals): (Vec<_>, Vec<_>) =
             monitors.into_iter().partition(|m| m.is_laptop());
         // Wie in switch_to_multi: nur das erste Panel ist "der Laptop", weitere
@@ -134,21 +176,37 @@ impl App {
         externals.extend(laptops);
         order::sort_externals(&mut externals);
 
-        let mut entries: Vec<Entry> = externals
-            .into_iter()
-            .zip('1'..='9')
-            .map(|(monitor, label)| Entry {
+        let mut mismatch = Vec::new();
+        let mut entry = |label: char, monitor: Monitor| {
+            let auto = auto_scale(&monitor);
+            let (w, h) = monitor
+                .native_mode()
+                .map_or((1920, 1080), |m| (u32::from(m.x), u32::from(m.y)));
+            let scale = match stored_scale(&monitor) {
+                Some(s) if s.is_valid(w, h) => s,
+                Some(_) => {
+                    mismatch.push(format!(
+                        "Gespeicherter Scale für {label} passt nicht zur Auflösung, nehme auto ({auto})"
+                    ));
+                    auto
+                }
+                None => auto,
+            };
+            Entry {
                 label,
                 monitor,
                 off: false,
-            })
+                scale,
+                initial_scale: scale,
+            }
+        };
+        let mut entries: Vec<Entry> = externals
+            .into_iter()
+            .zip('1'..='9')
+            .map(|(monitor, label)| entry(label, monitor))
             .collect();
         if let Some(laptop) = laptop {
-            entries.push(Entry {
-                label: LAPTOP_LABEL,
-                monitor: laptop,
-                off: false,
-            });
+            entries.push(entry(LAPTOP_LABEL, laptop));
         }
 
         match start_order {
@@ -170,10 +228,17 @@ impl App {
             typed: Vec::new(),
             overlay: None,
             reverse,
-            message: start_order.map(|_| {
-                "Noch nicht alle Monitore konfiguriert: Startanordnung angewendet".to_owned()
-            }),
+            alignment,
+            initial_alignment: alignment,
+            scale_hinted: false,
+            message: None,
         };
+        let messages: Vec<String> = start_order
+            .map(|_| "Noch nicht alle Monitore konfiguriert: Startanordnung angewendet".to_owned())
+            .into_iter()
+            .chain(mismatch)
+            .collect();
+        app.message = (!messages.is_empty()).then(|| messages.join("; "));
         app.initial = app.entries.iter().map(|e| e.label).collect();
         app
     }
@@ -187,6 +252,96 @@ impl App {
             .iter()
             .map(|e| e.label)
             .ne(self.initial.iter().copied())
+            || self.entries.iter().any(|e| e.scale != e.initial_scale)
+            || self.alignment != self.initial_alignment
+    }
+
+    /// Zählt die Ausrichtung? Nicht, wenn nur ein Monitor eingeschaltet ist.
+    fn alignment_matters(&self) -> bool {
+        self.entries.iter().filter(|e| !e.off).count() > 1
+    }
+
+    /// Größte logische Höhe der eingeschalteten Monitore
+    fn max_height(&self) -> u32 {
+        self.entries
+            .iter()
+            .filter(|e| !e.off)
+            .map(|e| e.logical_size().1)
+            .max()
+            .unwrap_or(1)
+            .max(1)
+    }
+
+    /// Scale des ausgewählten Monitors eine Stufe weiter (`delta` = ±1);
+    /// an den Enden der Liste bleibt er stehen.
+    fn change_scale(&mut self, delta: isize) {
+        let Some(entry) = self.entries.get_mut(self.selected) else {
+            return;
+        };
+        let (w, h) = entry.native_size();
+        let valid = Scale::valid_scales(w, h);
+        let pos = valid.partition_point(|s| *s < entry.scale);
+        let target = if delta < 0 {
+            pos.checked_sub(1)
+        } else {
+            let next = pos + usize::from(valid.get(pos) == Some(&entry.scale));
+            (next < valid.len()).then_some(next)
+        };
+        let label = entry.label;
+        let Some(&scale) = target.and_then(|i| valid.get(i)) else {
+            let (word, end) = if delta < 0 {
+                ("kleinster", valid.first())
+            } else {
+                ("größter", valid.last())
+            };
+            let shown = end.map_or(entry.scale, |s| *s);
+            self.message = Some(format!("{label}: {word} Scale ({shown})"));
+            return;
+        };
+        entry.scale = scale;
+        self.after_scale_change();
+    }
+
+    /// Ausgewählten Monitor auf den automatischen Wert zurücksetzen
+    fn reset_scale(&mut self) {
+        let Some(entry) = self.entries.get_mut(self.selected) else {
+            return;
+        };
+        if entry.scale != entry.auto() {
+            entry.scale = entry.auto();
+            self.after_scale_change();
+        }
+    }
+
+    fn after_scale_change(&mut self) {
+        let entry = &self.entries[self.selected];
+        self.message = if entry.off {
+            Some(format!(
+                "{} ist aus, Scale gilt beim nächsten Einschalten",
+                entry.label
+            ))
+        } else if !self.scale_hinted {
+            Some("Scale wirkt erst nach Enter".to_owned())
+        } else {
+            None
+        };
+        self.scale_hinted = true;
+    }
+
+    /// Ausrichtung wechseln: `up` = Richtung "oben bündig"; an den Enden bleibt sie.
+    fn change_alignment(&mut self, up: bool) {
+        if !self.alignment_matters() {
+            self.message = Some("Nur ein Monitor: Ausrichtung entfällt".to_owned());
+            return;
+        }
+        const ALL: [Alignment; 3] = [Alignment::Top, Alignment::Center, Alignment::Bottom];
+        let i = ALL.iter().position(|a| *a == self.alignment).unwrap_or(0);
+        match (i, up) {
+            (0, true) => self.message = Some("Schon oben bündig".to_owned()),
+            (2, false) => self.message = Some("Schon unten bündig".to_owned()),
+            (_, true) => self.alignment = ALL[i - 1],
+            (_, false) => self.alignment = ALL[i + 1],
+        }
     }
 
     fn event_loop(&mut self, terminal: &mut DefaultTerminal) -> Outcome {
@@ -234,6 +389,11 @@ impl App {
             KeyCode::Char('o') => self.toggle_overlay(),
             KeyCode::Left => self.step(-1, shift || self.grabbed),
             KeyCode::Right => self.step(1, shift || self.grabbed),
+            KeyCode::Char('+' | '=') => self.change_scale(1),
+            KeyCode::Char('-') => self.change_scale(-1),
+            KeyCode::Char('a') => self.reset_scale(),
+            KeyCode::Up => self.change_alignment(true),
+            KeyCode::Down => self.change_alignment(false),
             KeyCode::Char(c)
                 if !key
                     .modifiers
@@ -304,16 +464,30 @@ impl App {
     }
 
     fn draw(&self, frame: &mut Frame) {
+        let area = frame.area();
+        if area.height < MIN_HEIGHT {
+            let text = format!("Fenster zu klein (mind. {MIN_HEIGHT} Zeilen) – Esc/q beendet");
+            frame.render_widget(
+                Paragraph::new(text).centered().wrap(Wrap { trim: true }),
+                area,
+            );
+            return;
+        }
+        // Platz für die Reihen: zuerst die "Neu"-Reihe (mindestens 5, höchstens 12
+        // Zeilen), die "Vorher"-Reihe nur dann hoch, wenn danach noch Platz bleibt
+        let free = area.height - 8;
+        let old_height = if free >= 6 + 5 { 6 } else { 3 };
+        let new_height = (free - old_height).min(12);
         let [input, old_title, old_row, new_title, new_row, footer] = Layout::vertical([
             Constraint::Length(2),
             Constraint::Length(1),
-            Constraint::Length(6),
+            Constraint::Length(old_height),
             Constraint::Length(1),
-            Constraint::Length(6),
+            Constraint::Length(new_height),
             Constraint::Length(4),
         ])
         .flex(Flex::Center)
-        .areas(frame.area());
+        .areas(area);
 
         let mut input_lines = vec![if self.typed.is_empty() {
             Line::from("Tippe die neue Reihenfolge, z.B. L21".dim())
@@ -341,23 +515,63 @@ impl App {
             labels_string(self.initial.iter().copied()).into(),
         ]);
         frame.render_widget(Paragraph::new(old_line).centered(), old_title);
-        Self::draw_row(frame, old_row, &old, None);
+        // Mit dem Scale, den Hyprland gerade benutzt, damit der Vergleich stimmt
+        let old_widths: Vec<u32> = old
+            .iter()
+            .map(|e| {
+                let (w, h) = e.native_size();
+                e.monitor
+                    .current_scale()
+                    .unwrap_or_else(|| e.auto())
+                    .logical(w, h)
+                    .0
+            })
+            .collect();
+        for (entry, rect) in old.iter().zip(Self::row_rects(old_row, &old_widths)) {
+            let mode = entry.monitor.native_mode().map(|m| m.to_string());
+            let mut lines = vec![
+                Line::from(entry.monitor.name().bold()),
+                Line::from(mode.unwrap_or_default().dim()),
+            ];
+            if !entry.is_laptop() {
+                lines.push(Line::from(entry.monitor.identity().dim()));
+            }
+            // Die alte Anordnung nur zum Vergleich, daher gedämpft
+            Self::draw_box(
+                frame,
+                rect,
+                entry,
+                Color::DarkGray,
+                BorderType::Rounded,
+                lines,
+            );
+        }
 
         let state = if self.is_changed() {
             "  geändert".yellow()
         } else {
             "  unverändert".dim()
         };
-        let new_line = Line::from(vec!["Neu  ".dim(), self.order_string().bold(), state]);
-        frame.render_widget(Paragraph::new(new_line).centered(), new_title);
-        let new: Vec<&Entry> = self.entries.iter().collect();
-        Self::draw_row(frame, new_row, &new, Some((self.selected, self.grabbed)));
+        let mut new_line = vec!["Neu  ".dim(), self.order_string().bold()];
+        if self.alignment_matters() {
+            let name = self.alignment_name();
+            new_line.push("  ·  ".dim());
+            if self.all_same_height() {
+                new_line.push(format!("{name} (alle gleich hoch)").dim());
+            } else {
+                new_line.push(name.into());
+            }
+        }
+        new_line.push(state);
+        frame.render_widget(Paragraph::new(Line::from(new_line)).centered(), new_title);
+        self.draw_new_row(frame, new_row);
 
         let help = vec![
             Line::default(),
             Line::from("←/→ auswählen   Shift+←/→ oder Leertaste+←/→ verschieben".dim()),
-            Line::from("L, 1, 2, … tippen   Enter übernehmen   Esc/q abbrechen".dim()),
+            Line::from("+/- Scale   a auto   ↑/↓ Ausrichtung   L, 1, 2, … tippen".dim()),
             Line::from(vec![
+                "Enter übernehmen   Esc/q abbrechen   ".dim(),
                 "o Nummern auf den Monitoren: ".dim(),
                 if self.overlay.is_some() {
                     "an".green()
@@ -369,59 +583,126 @@ impl App {
         frame.render_widget(Paragraph::new(help).centered(), footer);
     }
 
-    /// Eine Reihe Monitore. `selection`: (ausgewählter Index, verschieben aktiv)
-    fn draw_row(
-        frame: &mut Frame,
-        area: Rect,
-        entries: &[&Entry],
-        selection: Option<(usize, bool)>,
-    ) {
-        let constraints = entries
+    /// Nur die Scales, die vom automatischen Wert abweichen (nur die werden gespeichert)
+    fn custom_scales(&self) -> Vec<(char, Scale)> {
+        self.entries
             .iter()
-            .map(|e| Constraint::Fill((e.logical_width() / 160).max(1) as u16));
-        let areas = Layout::horizontal(constraints)
+            .filter(|e| e.scale != e.auto())
+            .map(|e| (e.label, e.scale))
+            .collect()
+    }
+
+    fn alignment_name(&self) -> &'static str {
+        match self.alignment {
+            Alignment::Top => "oben bündig",
+            Alignment::Center => "mittig",
+            Alignment::Bottom => "unten bündig",
+        }
+    }
+
+    /// Haben alle eingeschalteten Monitore dieselbe logische Höhe?
+    fn all_same_height(&self) -> bool {
+        let max = self.max_height();
+        self.entries
+            .iter()
+            .filter(|e| !e.off)
+            .all(|e| e.logical_size().1 == max)
+    }
+
+    /// Eine Fläche pro Monitor, nebeneinander und proportional zur Breite
+    fn row_rects(area: Rect, widths: &[u32]) -> Vec<Rect> {
+        let constraints = widths
+            .iter()
+            .map(|w| Constraint::Fill((w / 160).max(1) as u16));
+        Layout::horizontal(constraints)
             .spacing(1)
             .horizontal_margin(2)
-            .split(area);
+            .split(area)
+            .to_vec()
+    }
 
-        for (i, (entry, area)) in entries.iter().zip(areas.iter()).enumerate() {
-            let (color, border) = match selection {
-                Some((selected, true)) if selected == i => (Color::Green, BorderType::Double),
-                Some((selected, false)) if selected == i => (Color::Yellow, BorderType::Thick),
-                Some(_) => (Color::Reset, BorderType::Rounded),
-                // Die alte Anordnung nur zum Vergleich, daher gedämpft
-                None => (Color::DarkGray, BorderType::Rounded),
-            };
-            let title = if entry.is_laptop() {
-                " L · Laptop ".to_owned()
+    /// Die "Neu"-Reihe: Höhe proportional zur logischen Höhe, Lage nach Ausrichtung
+    fn draw_new_row(&self, frame: &mut Frame, area: Rect) {
+        let widths: Vec<u32> = self.entries.iter().map(|e| e.logical_size().0).collect();
+        let max = self.max_height();
+        let full = u32::from(area.height);
+        for (i, (entry, rect)) in self
+            .entries
+            .iter()
+            .zip(Self::row_rects(area, &widths))
+            .enumerate()
+        {
+            let (_, h) = entry.logical_size();
+            let (height, offset) = if entry.off {
+                (BOX_MIN.min(full), 0)
             } else {
-                format!(" {} ", entry.label)
+                let mut height = (full * h + max / 2) / max;
+                // Kleinere Monitore mindestens 2 Zeilen kürzer, sonst sähen
+                // "mittig" und "oben bündig" gleich aus
+                if h < max {
+                    height = height.min(full.saturating_sub(2));
+                }
+                let height = height.max(BOX_MIN).min(full);
+                (height, self.alignment.y(full, height))
             };
-            let block = Block::bordered()
-                .border_type(border)
-                .border_style(Style::new().fg(color))
-                .title(Line::from(title).centered().add_modifier(Modifier::BOLD));
+            let rect = Rect {
+                y: area.y + offset as u16,
+                height: height as u16,
+                ..rect
+            };
 
-            let mode = entry
-                .monitor
-                .native_mode()
-                .map(|m| m.to_string())
-                .unwrap_or_default();
-            let mut lines = vec![
-                Line::from(entry.monitor.name().bold()),
-                Line::from(mode.dim()),
-            ];
-            if entry.off {
-                lines.push(Line::from("aus (Deckel zu)".yellow()));
-            } else if !entry.is_laptop() {
-                lines.push(Line::from(entry.monitor.identity().dim()));
-            }
-            let paragraph = Paragraph::new(lines)
-                .centered()
-                .wrap(Wrap { trim: true })
-                .block(block);
-            frame.render_widget(paragraph, *area);
+            let (color, border) = match (i == self.selected, self.grabbed) {
+                (true, true) => (Color::Green, BorderType::Double),
+                (true, false) => (Color::Yellow, BorderType::Thick),
+                _ => (Color::Reset, BorderType::Rounded),
+            };
+            let lines = if entry.off {
+                vec![
+                    Line::from(entry.monitor.name().dim()),
+                    Line::from("aus (Deckel zu)".yellow().dim()),
+                ]
+            } else {
+                let (w, h) = entry.native_size();
+                let (lw, lh) = entry.scale.logical(w, h);
+                let auto = entry.auto();
+                let auto_line = if entry.scale == auto {
+                    Line::from("(auto)".dim())
+                } else {
+                    Line::from(format!("auto: {auto}").dim())
+                };
+                let mut lines = vec![
+                    Line::from(format!("×{} → {lw}x{lh}", entry.scale).bold()),
+                    auto_line,
+                    Line::from(entry.monitor.name().bold()),
+                ];
+                if !entry.is_laptop() {
+                    lines.push(Line::from(entry.monitor.identity().dim()));
+                }
+                lines
+            };
+            let color = if entry.off { Color::DarkGray } else { color };
+            Self::draw_box(frame, rect, entry, color, border, lines);
         }
+    }
+
+    fn draw_box(
+        frame: &mut Frame,
+        area: Rect,
+        entry: &Entry,
+        color: Color,
+        border: BorderType,
+        lines: Vec<Line>,
+    ) {
+        let title = if entry.is_laptop() {
+            " L · Laptop ".to_owned()
+        } else {
+            format!(" {} ", entry.label)
+        };
+        let block = Block::bordered()
+            .border_type(border)
+            .border_style(Style::new().fg(color))
+            .title(Line::from(title).centered().add_modifier(Modifier::BOLD));
+        frame.render_widget(Paragraph::new(lines).centered().block(block), area);
     }
 
     /// Schreibt die Config und speichert die Anordnung für `multi`/`next`/`prev`.
@@ -445,7 +726,14 @@ impl App {
     }
 
     fn apply(self, config: &Config) {
-        let order = self.order_string();
+        let mut summary = vec![self.order_string()];
+        if self.alignment_matters() {
+            summary.push(self.alignment_name().to_owned());
+        }
+        for (label, scale) in self.custom_scales() {
+            summary.push(format!("{label} ×{scale}"));
+        }
+        let order = summary.join(" · ");
         let (perm, laptop_position) = self.to_store();
         let mut sorted_externals: Vec<Option<&Monitor>> = vec![None; perm.len()];
         for entry in self.entries.iter().filter(|e| !e.is_laptop()) {
@@ -454,6 +742,20 @@ impl App {
         let sorted_externals: Vec<&Monitor> = sorted_externals.into_iter().flatten().collect();
         // Ohne Laptop-Bildschirm die gespeicherte Laptop-Stelle nicht überschreiben
         order::save_order(&sorted_externals, &perm, laptop_position);
+        // Scales nur als Abweichung vom automatischen Wert (set_scale löscht sonst)
+        for e in &self.entries {
+            order::set_scale(&e.monitor, e.scale);
+        }
+        let externals: Vec<Monitor> = sorted_externals.iter().map(|m| (*m).clone()).collect();
+        if !externals.is_empty() {
+            order::save_alignment(&externals, self.alignment);
+        }
+        let alignment = self.alignment;
+        let scales: Vec<(String, Scale)> = self
+            .entries
+            .iter()
+            .map(|e| (e.monitor.name().to_owned(), e.scale))
+            .collect();
 
         let mut monitors: Vec<(Monitor, MonitorType)> = self
             .entries
@@ -467,8 +769,13 @@ impl App {
                 (e.monitor, r#type)
             })
             .collect();
-        crate::write_monitor_configs(&mut monitors, config);
-        println!("Anordnung übernommen: {order}");
+        crate::write_monitor_configs_with(&mut monitors, config, alignment, |m| {
+            scales
+                .iter()
+                .find(|(name, _)| name == m.name())
+                .map_or_else(|| auto_scale(m), |(_, s)| *s)
+        });
+        println!("Übernommen: {order}");
     }
 }
 
@@ -496,6 +803,8 @@ Monitor DP-6 (ID 2):
             ),
             None,
             false,
+            Alignment::Top,
+            |_| None,
         )
     }
 
@@ -525,7 +834,7 @@ Monitor DP-6 (ID 2):
             .map(|e| e.monitor)
             .collect::<Vec<_>>();
         let order = ["eDP-1", "DP-5", "DP-6"].map(String::from);
-        let app = App::new(monitors, Some(&order), false);
+        let app = App::new(monitors, Some(&order), false, Alignment::Top, |_| None);
         assert_eq!(app.order_string(), "L 1 2");
         assert_eq!(app.initial, vec!['L', '1', '2']);
         assert!(app.message.is_some());
@@ -550,7 +859,7 @@ Monitor DP-6 (ID 2):
         for reverse in [false, true] {
             for typed in ["L12", "1L2", "21L", "2L1"] {
                 let monitors = app().entries.into_iter().map(|e| e.monitor).collect();
-                let mut app = App::new(monitors, None, reverse);
+                let mut app = App::new(monitors, None, reverse, Alignment::Top, |_| None);
                 typed.chars().for_each(|c| app.type_label(c));
                 let (perm, laptop) = app.to_store();
                 assert_eq!(
@@ -622,5 +931,211 @@ Monitor DP-6 (ID 2):
         assert!(app.is_changed());
         app.step(-1, true);
         assert!(!app.is_changed());
+    }
+
+    const DOCK: &str = "Monitor eDP-1 (ID 0):
+\t2880x1800@120.00000 at 5120x0
+\tdescription: Laptop Panel
+\tavailableModes: 2880x1800@120.00Hz
+Monitor DP-5 (ID 1):
+\t3840x2160@60.00000 at 2560x0
+\tdescription: Monitor A
+\tphysical size (mm): 598x336
+\tavailableModes: 3840x2160@60.00Hz
+Monitor DP-6 (ID 2):
+\t1920x1080@60.00000 at 0x0
+\tdescription: Monitor B
+\tavailableModes: 1920x1080@60.00Hz";
+
+    fn with(text: &str) -> App {
+        App::new(
+            parsing::parse_monitors(text),
+            None,
+            false,
+            Alignment::Top,
+            |_| None,
+        )
+    }
+
+    fn dock() -> App {
+        with(DOCK)
+    }
+
+    fn key(app: &mut App, code: KeyCode) {
+        app.handle_key(KeyEvent::new(code, KeyModifiers::NONE));
+    }
+
+    /// Zeichnet in ein Terminal der Größe w x h, eine Zeichenkette pro Zeile
+    fn render(app: &App, w: u16, h: u16) -> Vec<String> {
+        let mut terminal =
+            ratatui::Terminal::new(ratatui::backend::TestBackend::new(w, h)).unwrap();
+        terminal.draw(|f| app.draw(f)).unwrap();
+        let buffer = terminal.backend().buffer().clone();
+        (0..h)
+            .map(|y| (0..w).map(|x| buffer[(x, y)].symbol()).collect::<String>())
+            .collect()
+    }
+
+    /// Zeile, in der die Box mit diesem Titel (zuletzt im Bild, also "Neu") oben beginnt
+    fn top_of(lines: &[String], title: &str) -> usize {
+        lines.iter().rposition(|l| l.contains(title)).unwrap()
+    }
+
+    #[test]
+    fn scale_keys_stop_at_ends() {
+        let mut app = dock();
+        // Ausgewählt ist Eintrag 0: "2" (1080p, auto 1)
+        assert_eq!(app.entries[app.selected].label, '2');
+        assert_eq!(app.entries[0].scale, Scale::ONE);
+        key(&mut app, KeyCode::Char('-'));
+        assert_eq!(app.entries[0].scale, Scale::ONE);
+        assert_eq!(app.message.as_deref(), Some("2: kleinster Scale (1)"));
+        key(&mut app, KeyCode::Char('+'));
+        assert!(app.entries[0].scale > Scale::ONE);
+        assert_eq!(app.message.as_deref(), Some("Scale wirkt erst nach Enter"));
+        assert!(app.is_changed());
+        for _ in 0..200 {
+            key(&mut app, KeyCode::Char('='));
+        }
+        assert_eq!(app.entries[0].scale, Scale(360));
+        assert_eq!(app.message.as_deref(), Some("2: größter Scale (3)"));
+        // a: zurück auf auto, danach ist nichts mehr geändert und nichts zu speichern
+        key(&mut app, KeyCode::Char('a'));
+        assert_eq!(app.entries[0].scale, Scale::ONE);
+        assert!(!app.is_changed());
+        assert!(app.custom_scales().is_empty());
+    }
+
+    #[test]
+    fn only_custom_scales_are_stored() {
+        let mut app = dock();
+        key(&mut app, KeyCode::Right);
+        // "1" ist 4K mit auto 1.67
+        assert_eq!(app.entries[1].label, '1');
+        assert_eq!(app.entries[1].scale, Scale(200));
+        assert!(app.custom_scales().is_empty());
+        key(&mut app, KeyCode::Char('-'));
+        assert_eq!(app.custom_scales(), vec![('1', app.entries[1].scale)]);
+        assert!(app.entries[1].scale < Scale(200));
+    }
+
+    #[test]
+    fn alignment_keys_stop_at_ends() {
+        let mut app = dock();
+        key(&mut app, KeyCode::Up);
+        assert_eq!(app.message.as_deref(), Some("Schon oben bündig"));
+        key(&mut app, KeyCode::Down);
+        assert_eq!(app.alignment, Alignment::Center);
+        assert!(app.is_changed());
+        key(&mut app, KeyCode::Down);
+        key(&mut app, KeyCode::Down);
+        assert_eq!(app.alignment, Alignment::Bottom);
+        assert_eq!(app.message.as_deref(), Some("Schon unten bündig"));
+        key(&mut app, KeyCode::Up);
+        key(&mut app, KeyCode::Up);
+        assert!(!app.is_changed());
+    }
+
+    #[test]
+    fn stored_scale_that_does_not_fit_falls_back_to_auto() {
+        let app = App::new(
+            parsing::parse_monitors(DOCK),
+            None,
+            false,
+            Alignment::Top,
+            |m| (m.name() == "DP-6").then_some(Scale(210)),
+        );
+        let message = app.message.as_deref().unwrap();
+        assert!(message.contains("Gespeicherter Scale für 2 passt nicht"));
+        assert_eq!(app.entries[0].scale, Scale::ONE);
+    }
+
+    #[test]
+    fn rows_follow_alignment() {
+        let mut app = dock();
+        // 4K mit 1.67 = 2304 x 1296, Laptop 1440x900, 1080p 1920x1080
+        let mut tops = Vec::new();
+        for alignment in [Alignment::Top, Alignment::Center, Alignment::Bottom] {
+            app.alignment = alignment;
+            let lines = render(&app, 120, 30);
+            tops.push((top_of(&lines, " 2 "), top_of(&lines, " 1 ")));
+        }
+        // "1" ist am höchsten, bleibt also immer an derselben Stelle
+        assert_eq!(tops[0].1, tops[1].1);
+        assert_eq!(tops[1].1, tops[2].1);
+        // "2" rutscht nach unten
+        assert!(tops[0].0 < tops[1].0 && tops[1].0 < tops[2].0, "{tops:?}");
+        assert_eq!(tops[0].0, tops[0].1);
+    }
+
+    #[test]
+    fn title_shows_alignment_and_hides_for_single_monitor() {
+        let lines = render(&dock(), 120, 30);
+        assert!(
+            lines
+                .iter()
+                .any(|l| l.contains("Neu  2 1 L  ·  oben bündig  unverändert"))
+        );
+        let mut single = with(
+            "Monitor DP-5 (ID 1):\n\t2560x1440@60.00000 at 0x0\n\tavailableModes: 2560x1440@60.00Hz",
+        );
+        let lines = render(&single, 120, 30);
+        assert!(lines.iter().any(|l| l.contains("Neu  1  unverändert")));
+        assert!(!lines.iter().any(|l| l.contains("bündig")));
+        key(&mut single, KeyCode::Down);
+        assert_eq!(
+            single.message.as_deref(),
+            Some("Nur ein Monitor: Ausrichtung entfällt")
+        );
+    }
+
+    #[test]
+    fn equal_heights_are_noted() {
+        let app = with(
+            "Monitor DP-5 (ID 1):\n\t2560x1440@60.00000 at 0x0\n\tdescription: A\n\tavailableModes: 2560x1440@60.00Hz\nMonitor DP-6 (ID 2):\n\t2560x1440@60.00000 at 0x0\n\tdescription: B\n\tavailableModes: 2560x1440@60.00Hz",
+        );
+        let lines = render(&app, 100, 30);
+        assert!(
+            lines
+                .iter()
+                .any(|l| l.contains("oben bündig (alle gleich hoch)"))
+        );
+    }
+
+    #[test]
+    fn box_content_and_small_window() {
+        let mut app = dock();
+        key(&mut app, KeyCode::Right);
+        key(&mut app, KeyCode::Char('-'));
+        let text = render(&app, 120, 30).join("\n");
+        assert!(text.contains("×1.67 → 2304x1296") || text.contains("×1.6 → 2400x1350"));
+        assert!(text.contains("auto: 1.67"), "{text}");
+        assert!(text.contains("(auto)"), "{text}");
+        let small = render(&app, 80, 15).join("\n");
+        assert!(
+            small.contains("Fenster zu klein (mind. 16 Zeilen) – Esc/q beendet"),
+            "{small}"
+        );
+        let min = render(&app, 120, 16).join("\n");
+        assert!(min.contains("Neu") && !min.contains("zu klein"), "{min}");
+    }
+
+    #[test]
+    fn closed_laptop_gets_dimmed_box_on_top() {
+        let mut app = dock();
+        for e in app.entries.iter_mut().filter(|e| e.is_laptop()) {
+            e.off = true;
+        }
+        app.alignment = Alignment::Bottom;
+        let lines = render(&app, 120, 30);
+        assert!(lines.join("\n").contains("aus (Deckel zu)"));
+        assert_eq!(top_of(&lines, " L · Laptop "), top_of(&lines, " 1 "));
+        // Scale-Änderung am ausgeschalteten Laptop bleibt erlaubt, mit Hinweis
+        app.selected = app.entries.iter().position(Entry::is_laptop).unwrap();
+        key(&mut app, KeyCode::Char('-'));
+        assert_eq!(
+            app.message.as_deref(),
+            Some("L ist aus, Scale gilt beim nächsten Einschalten")
+        );
     }
 }

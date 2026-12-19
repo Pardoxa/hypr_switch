@@ -83,6 +83,14 @@ pub fn sort_externals(monitors: &mut [Monitor]) {
     monitors.sort_by(|a, b| (a.identity(), a.name()).cmp(&(b.identity(), b.name())));
 }
 
+/// Gespeicherter Scale des Monitors, auch wenn er nicht zur Auflösung passt.
+pub fn stored_scale(monitor: &Monitor) -> Option<Scale> {
+    load_state()
+        .scales
+        .get(monitor.identity())
+        .map(|&v| Scale::from_f64(v))
+}
+
 /// Scale, mit dem der Monitor betrieben wird: der gespeicherte, wenn er zur
 /// nativen Auflösung passt, sonst der automatische.
 pub fn effective_scale(monitor: &Monitor) -> Scale {
@@ -90,17 +98,13 @@ pub fn effective_scale(monitor: &Monitor) -> Scale {
     let Some(mode) = monitor.native_mode() else {
         return auto;
     };
-    load_state()
-        .scales
-        .get(monitor.identity())
-        .map(|&v| Scale::from_f64(v))
+    stored_scale(monitor)
         .filter(|s| s.is_valid(u32::from(mode.x), u32::from(mode.y)))
         .unwrap_or(auto)
 }
 
 /// Speichert den Scale eines Monitors. Entspricht er dem automatischen Wert,
 /// wird der Eintrag stattdessen gelöscht.
-#[allow(dead_code)] // wird erst vom TUI (AP2) benutzt
 pub fn set_scale(monitor: &Monitor, scale: Scale) {
     if scale == auto_scale(monitor) {
         return clear_scale(monitor);
@@ -113,7 +117,6 @@ pub fn set_scale(monitor: &Monitor, scale: Scale) {
 }
 
 /// Löscht den gespeicherten Scale, danach gilt wieder der automatische.
-#[allow(dead_code)] // wird erst vom TUI (AP2) benutzt
 pub fn clear_scale(monitor: &Monitor) {
     let mut state = load_state();
     if state.scales.remove(monitor.identity()).is_some() {
@@ -131,7 +134,6 @@ pub fn stored_alignment(externals: &[Monitor]) -> Alignment {
 }
 
 /// Speichert die Ausrichtung für diese externen Monitore.
-#[allow(dead_code)] // wird erst vom TUI (AP2) benutzt
 pub fn save_alignment(externals: &[Monitor], alignment: Alignment) {
     let mut state = load_state();
     state.alignments.insert(key(externals), alignment);

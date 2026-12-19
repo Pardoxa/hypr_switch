@@ -194,8 +194,6 @@ pub fn laptop_should_be_off(laptop: &Monitor, any_external: bool) -> bool {
 /// all_monitors: Monitors in order from left to right.
 /// main_monitors: Which of the monitors are main monitors?
 pub fn write_monitor_configs(all_monitors: &mut [(Monitor, MonitorType)], config: &Config) {
-    let file = std::fs::File::create(TMP_CURRENT_CONF.deref()).unwrap();
-    let mut settings = BufWriter::new(file);
     let externals: Vec<Monitor> = all_monitors
         .iter()
         .map(|(m, _)| m)
@@ -203,13 +201,20 @@ pub fn write_monitor_configs(all_monitors: &mut [(Monitor, MonitorType)], config
         .cloned()
         .collect();
     let alignment = order::stored_alignment(&externals);
-    render_monitor_configs(
-        &mut settings,
-        all_monitors,
-        config,
-        alignment,
-        order::effective_scale,
-    );
+    write_monitor_configs_with(all_monitors, config, alignment, order::effective_scale);
+}
+
+/// Wie [`write_monitor_configs`], aber mit vorgegebener Ausrichtung und Scales
+/// (das TUI schreibt, was es zeigt, nicht das, was auf der Platte steht)
+pub fn write_monitor_configs_with(
+    all_monitors: &mut [(Monitor, MonitorType)],
+    config: &Config,
+    alignment: Alignment,
+    scale_of: impl Fn(&Monitor) -> Scale,
+) {
+    let file = std::fs::File::create(TMP_CURRENT_CONF.deref()).unwrap();
+    let mut settings = BufWriter::new(file);
+    render_monitor_configs(&mut settings, all_monitors, config, alignment, scale_of);
     drop(settings);
     std::fs::rename(TMP_CURRENT_CONF.deref(), CURRENT_CONF.deref()).unwrap();
 }
