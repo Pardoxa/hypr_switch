@@ -648,6 +648,7 @@ dependencies = [
  "dirs",
  "ratatui",
  "serde",
+ "signal-hook",
  "smithay-client-toolkit",
  "toml",
 ]

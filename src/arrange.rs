@@ -21,6 +21,8 @@ use std::io::IsTerminal;
 use std::ops::Deref;
 use std::process::Command;
 use std::rc::Rc;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use crate::domain::{Alignment, Scale, auto_scale};
@@ -90,6 +92,8 @@ struct App {
     initial_alignment: Alignment,
     config: Config,
     preview: Preview,
+    /// Von SIGHUP/SIGTERM gesetzt: abbrechen wie mit Esc
+    stop: Arc<AtomicBool>,
 }
 
 /// Wie lange keine Taste kommen darf, bevor die Vorschau gesendet wird
@@ -139,75 +143,36 @@ fn debounce_remaining(pending_since: Option<Instant>, now: Instant) -> Option<Du
     pending_since.map(|since| DEBOUNCE.saturating_sub(now.saturating_duration_since(since)))
 }
 
-/// Eltern-PID aus dem Inhalt von `/proc/<pid>/stat` (der Name steht in Klammern
-/// und darf Leerzeichen enthalten)
-fn parent_pid(stat: &str) -> Option<u32> {
-    stat.rsplit_once(')')?
-        .1
-        .split_whitespace()
-        .nth(1)?
-        .parse()
-        .ok()
-}
-
-/// Alle `"pid": N` aus `hyprctl clients -j`
-fn client_pids(json: &str) -> Vec<u32> {
-    json.split("\"pid\":")
-        .skip(1)
-        .filter_map(|rest| {
-            let digits: String = rest
-                .trim_start()
-                .chars()
-                .take_while(char::is_ascii_digit)
-                .collect();
-            digits.parse().ok()
-        })
-        .collect()
-}
-
-/// Das Terminal-Fenster: der erste Vorfahre (oder wir selbst), der ein Fenster hat
-fn terminal_pid(
-    start: u32,
-    parent_of: impl Fn(u32) -> Option<u32>,
-    clients: &[u32],
-) -> Option<u32> {
-    let mut pid = start;
-    // Obergrenze gegen Schleifen
-    for _ in 0..64 {
-        if clients.contains(&pid) {
-            return Some(pid);
-        }
-        pid = parent_of(pid).filter(|p| *p > 1)?;
-    }
-    None
-}
-
-fn find_terminal_pid() -> Option<u32> {
+/// Adresse des gerade fokussierten Fensters (das Terminal) aus `hyprctl activewindow -j`
+fn active_window_address() -> Option<String> {
     let out = Command::new("hyprctl")
-        .args(["clients", "-j"])
+        .args(["activewindow", "-j"])
         .output()
         .ok()?;
-    let clients = client_pids(&String::from_utf8_lossy(&out.stdout));
-    terminal_pid(
-        std::process::id(),
-        |pid| parent_pid(&std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?),
-        &clients,
-    )
+    parse_address(&String::from_utf8_lossy(&out.stdout))
+}
+
+/// Nur `0x` + Hex, weil die Adresse in einen Lua-String kommt
+fn parse_address(json: &str) -> Option<String> {
+    let rest = json.split("\"address\":").nth(1)?.trim_start();
+    let address = rest.strip_prefix('"')?.split('"').next()?;
+    let hex = address.strip_prefix("0x")?;
+    (!hex.is_empty() && hex.chars().all(|c| c.is_ascii_hexdigit())).then(|| address.to_owned())
 }
 
 /// Der echte Weg: `hyprctl eval`, danach das Terminal wieder fokussieren
 /// (`follow_mouse` könnte den Fokus sonst auf ein anderes Fenster verschoben haben)
-fn hyprctl_sender(terminal: Option<u32>) -> Sender {
+fn hyprctl_sender(terminal: Option<String>) -> Sender {
     Box::new(move |blocks| {
         let out = Command::new("hyprctl")
             .args(["eval", blocks])
             .output()
             .map_err(|e| format!("hyprctl nicht ausführbar: {e}"));
-        if let Some(pid) = terminal {
+        if let Some(address) = &terminal {
             let _ = Command::new("hyprctl")
                 .args([
                     "dispatch",
-                    &format!("hl.dsp.focus({{ window = \"pid:{pid}\" }})"),
+                    &format!("hl.dsp.focus({{ window = \"address:{address}\" }})"),
                 ])
                 .output();
         }
@@ -263,14 +228,29 @@ pub fn run(config: &Config, reverse: bool, direction: Option<Direction>) {
 
     // Vor ratatui::init anlegen, damit der Guard nach dem Terminal aufräumt
     let dirty = Rc::new(Cell::new(false));
+    let reload_ok = Rc::new(Cell::new(true));
     let guard = ReloadGuard {
         dirty: dirty.clone(),
-        reload: Box::new(|| {
-            let _ = Command::new("hyprctl").arg("reload").output();
+        reload: Box::new({
+            let reload_ok = reload_ok.clone();
+            move || {
+                reload_ok.set(
+                    Command::new("hyprctl")
+                        .arg("reload")
+                        .output()
+                        .is_ok_and(|o| o.status.success()),
+                )
+            }
         }),
     };
+    // SIGHUP (Terminal geschlossen) und SIGTERM beenden sonst ohne Aufräumen
+    let stop = Arc::new(AtomicBool::new(false));
+    for signal in [signal_hook::consts::SIGHUP, signal_hook::consts::SIGTERM] {
+        let _ = signal_hook::flag::register(signal, stop.clone());
+    }
     app.config = config.clone();
-    app.preview = Preview::new(hyprctl_sender(find_terminal_pid()), dirty.clone());
+    app.stop = stop;
+    app.preview = Preview::new(hyprctl_sender(active_window_address()), dirty.clone());
     app.arm_preview();
     let mut terminal = ratatui::init();
     // Erst nach ratatui::init, das selbst einen Panic-Hook setzt: Panics im
@@ -283,13 +263,19 @@ pub fn run(config: &Config, reverse: bool, direction: Option<Direction>) {
 
     match outcome {
         Outcome::Apply => {
-            // Die Vorschau gilt jetzt, kein Reload
+            app.apply();
+            // Die Vorschau gilt jetzt, kein Reload (erst nach erfolgreichem Schreiben)
             dirty.set(false);
-            app.apply(config)
         }
         Outcome::Cancel if dirty.get() => {
             drop(guard);
-            println!("Verworfen, Startzustand wiederhergestellt")
+            if reload_ok.get() {
+                println!("Verworfen, Startzustand wiederhergestellt")
+            } else {
+                println!(
+                    "Verworfen, aber hyprctl reload ist fehlgeschlagen – bitte „hyprctl reload“ selbst ausführen"
+                )
+            }
         }
         Outcome::Cancel if start_order.is_some() => {
             println!("Abgebrochen. Die Startanordnung ist schon angewendet, sonst nichts geändert.")
@@ -375,6 +361,7 @@ impl App {
             config: Config::default(),
             preview: Preview::new(Box::new(|_| Ok(())), Rc::default()),
             message: None,
+            stop: Arc::default(),
         };
         let messages: Vec<String> = start_order
             .map(|_| "Noch nicht alle Monitore konfiguriert: Startanordnung angewendet".to_owned())
@@ -486,23 +473,36 @@ impl App {
         // Seit wann gibt es eine ungesendete Änderung? (Entprellen)
         let mut pending: Option<Instant> = None;
         loop {
-            terminal
-                .draw(|frame| self.draw(frame))
-                .expect("could not draw terminal");
-            if let Some(wait) = debounce_remaining(pending, Instant::now())
-                && !event::poll(wait).expect("could not read terminal event")
+            if self.stop.load(Ordering::Relaxed) || terminal.draw(|frame| self.draw(frame)).is_err()
             {
-                self.flush_preview();
-                pending = None;
-                continue;
+                return Outcome::Cancel;
             }
-            if let Event::Key(key) = event::read().expect("could not read terminal event")
-                && key.kind == KeyEventKind::Press
-            {
-                if let Some(outcome) = self.handle_key(key) {
-                    return outcome;
+            // Immer mit Timeout, damit SIGHUP/SIGTERM bemerkt werden
+            let wait = debounce_remaining(pending, Instant::now());
+            match event::poll(wait.unwrap_or(Duration::from_millis(250))) {
+                Err(_) => return Outcome::Cancel,
+                Ok(false) => {
+                    if wait.is_some() {
+                        self.flush_preview();
+                        pending = None;
+                    }
+                    continue;
                 }
-                pending = Some(Instant::now());
+                Ok(true) => {}
+            }
+            match event::read() {
+                Err(_) => return Outcome::Cancel,
+                Ok(Event::Key(key)) if key.kind == KeyEventKind::Press => {
+                    if let Some(outcome) = self.handle_key(key) {
+                        if matches!(outcome, Outcome::Apply) {
+                            // Live-Zustand = das, was gleich gespeichert wird
+                            self.flush_preview();
+                        }
+                        return outcome;
+                    }
+                    pending = Some(Instant::now());
+                }
+                Ok(_) => {}
             }
         }
     }
@@ -547,15 +547,7 @@ impl App {
 
     fn monitors_and_scales(
         &self,
-    ) -> (
-        Vec<(Monitor, MonitorType)>,
-        impl Fn(&Monitor) -> Scale + use<>,
-    ) {
-        let scales: Vec<(String, Scale)> = self
-            .entries
-            .iter()
-            .map(|e| (e.monitor.name().to_owned(), e.scale))
-            .collect();
+    ) -> (Vec<(Monitor, MonitorType)>, impl Fn(&Monitor) -> Scale + '_) {
         let monitors = self
             .entries
             .iter()
@@ -568,11 +560,12 @@ impl App {
                 (e.monitor.clone(), r#type)
             })
             .collect();
-        (monitors, move |m: &Monitor| {
-            scales
+        (monitors, |m: &Monitor| {
+            self.entries
                 .iter()
-                .find(|(name, _)| name == m.name())
-                .map_or_else(|| auto_scale(m), |(_, s)| *s)
+                .find(|e| e.monitor.name() == m.name())
+                .map(|e| e.scale)
+                .expect("entry for every monitor")
         })
     }
 
@@ -945,7 +938,7 @@ impl App {
         (perm, laptop_position)
     }
 
-    fn apply(self, config: &Config) {
+    fn apply(self) {
         let mut summary = vec![self.order_string()];
         if self.alignment_matters() {
             summary.push(self.alignment_name().to_owned());
@@ -972,7 +965,7 @@ impl App {
             order::save_alignment(&externals, self.alignment);
         }
         let (mut monitors, scale_of) = self.monitors_and_scales();
-        crate::write_monitor_configs_with(&mut monitors, config, self.alignment, scale_of);
+        crate::write_monitor_configs_with(&mut monitors, &self.config, self.alignment, scale_of);
         println!("Übernommen: {order}");
     }
 }
@@ -1358,6 +1351,7 @@ Monitor DP-6 (ID 2):
     #[test]
     fn preview_sends_only_on_geometry_change() {
         let (mut app, sent) = previewing(dock());
+        let app_start = app.blocks();
         // Nur Auswahl: gleiche Blöcke, nichts senden
         key(&mut app, KeyCode::Right);
         app.flush_preview();
@@ -1378,18 +1372,23 @@ Monitor DP-6 (ID 2):
         // Unverändert: nicht noch einmal
         app.flush_preview();
         assert_eq!(sent.borrow().len(), 1);
+        // Zurück auf den Startzustand wird auch gesendet (letztes Senden war anders)
+        key(&mut app, KeyCode::Char('-'));
+        app.flush_preview();
+        assert_eq!(sent.borrow().len(), 2);
+        assert_eq!(sent.borrow().last(), Some(&app_start));
+        key(&mut app, KeyCode::Char('+'));
+        app.flush_preview();
+        assert_eq!(sent.borrow().len(), 3);
         // Ausrichtung
         key(&mut app, KeyCode::Down);
         app.flush_preview();
-        assert_eq!(sent.borrow().len(), 2);
+        assert_eq!(sent.borrow().len(), 4);
         // Reihenfolge verschieben
         key(&mut app, KeyCode::Left);
         app.step(1, true);
         app.flush_preview();
-        assert_eq!(sent.borrow().len(), 3);
-        // Zurück auf den Startzustand wird auch gesendet (letztes Senden war anders)
-        let before = sent.borrow()[0].clone();
-        assert_ne!(before, sent.borrow()[2]);
+        assert_eq!(sent.borrow().len(), 5);
     }
 
     #[test]
@@ -1468,17 +1467,13 @@ Monitor DP-6 (ID 2):
     }
 
     #[test]
-    fn finds_terminal_window_up_the_process_chain() {
-        let json = r#"[{"pid": 10, "x": 1}, {"pid":  20}]"#;
-        assert_eq!(client_pids(json), vec![10, 20]);
-        let parent = |p: u32| match p {
-            300 => Some(200),
-            200 => Some(20),
-            20 => Some(1),
-            _ => None,
-        };
-        assert_eq!(terminal_pid(300, parent, &[10, 20]), Some(20));
-        assert_eq!(terminal_pid(300, parent, &[10]), None);
-        assert_eq!(parent_pid("42 (my (cmd) x) S 7 42 42"), Some(7));
+    fn parses_only_plain_hex_addresses() {
+        assert_eq!(
+            parse_address(r#"{"address": "0x5581ab12", "x": 1}"#).as_deref(),
+            Some("0x5581ab12")
+        );
+        assert_eq!(parse_address(r#"{"address": "0x1\" }) evil"}"#), None);
+        assert_eq!(parse_address(r#"{"address": "0x"}"#), None);
+        assert_eq!(parse_address("Invalid"), None);
     }
 }

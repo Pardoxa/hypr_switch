@@ -241,14 +241,6 @@ pub fn render_monitor_blocks(
     scale_of: impl Fn(&Monitor) -> Scale,
 ) -> String {
     normalize_types(all_monitors, config);
-    render_blocks(all_monitors, alignment, scale_of)
-}
-
-fn render_blocks(
-    all_monitors: &[(Monitor, MonitorType)],
-    alignment: Alignment,
-    scale_of: impl Fn(&Monitor) -> Scale,
-) -> String {
     use std::fmt::Write as _;
     let mut out = String::new();
     let mut offset = 0;
@@ -292,8 +284,8 @@ fn render_monitor_configs(
     alignment: Alignment,
     scale_of: impl Fn(&Monitor) -> Scale,
 ) {
-    normalize_types(all_monitors, config);
-
+    // Zuerst, das normalisiert auch die Typen für die Liste
+    let blocks = render_monitor_blocks(all_monitors, config, alignment, scale_of);
     let mut main_monitor_counter = 0;
     writeln!(settings, "local monitor_list = {{").unwrap();
     for (monitor, _) in all_monitors
@@ -305,12 +297,7 @@ fn render_monitor_configs(
     }
     writeln!(settings, "}}\n").unwrap();
 
-    write!(
-        settings,
-        "{}",
-        render_blocks(all_monitors, alignment, scale_of)
-    )
-    .unwrap();
+    write!(settings, "{blocks}").unwrap();
 
     write_workspace_rules(settings, main_monitor_counter);
 }
