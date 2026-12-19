@@ -214,14 +214,8 @@ pub fn write_monitor_configs_with(
     std::fs::rename(TMP_CURRENT_CONF.deref(), CURRENT_CONF.deref()).unwrap();
 }
 
-/// Schreibt Monitore, Workspace-Regeln und Keybinds (ohne Dateien anzufassen)
-fn render_monitor_configs(
-    settings: &mut impl Write,
-    all_monitors: &mut [(Monitor, MonitorType)],
-    config: &Config,
-    alignment: Alignment,
-    scale_of: impl Fn(&Monitor) -> Scale,
-) {
+/// Wendet `ignore_monitor_type` an und macht den einzigen aktiven Monitor zum Main
+fn normalize_types(all_monitors: &mut [(Monitor, MonitorType)], config: &Config) {
     if config.ignore_monitor_type {
         all_monitors
             .iter_mut()
@@ -236,7 +230,27 @@ fn render_monitor_configs(
     if let (Some(only), None) = (active.next(), active.next()) {
         only.1 = MonitorType::Main;
     }
+}
 
+/// Nur die `hl.monitor`-Blöcke, genau so wie sie in `current_conf.lua` stehen.
+/// Die Live-Vorschau im TUI schickt diesen Text an Hyprland.
+pub fn render_monitor_blocks(
+    all_monitors: &mut [(Monitor, MonitorType)],
+    config: &Config,
+    alignment: Alignment,
+    scale_of: impl Fn(&Monitor) -> Scale,
+) -> String {
+    normalize_types(all_monitors, config);
+    render_blocks(all_monitors, alignment, scale_of)
+}
+
+fn render_blocks(
+    all_monitors: &[(Monitor, MonitorType)],
+    alignment: Alignment,
+    scale_of: impl Fn(&Monitor) -> Scale,
+) -> String {
+    use std::fmt::Write as _;
+    let mut out = String::new();
     let mut offset = 0;
     // Größte logische Höhe der eingeschalteten Monitore (für die Ausrichtung)
     let logical_size = |monitor: &Monitor| {
@@ -249,8 +263,38 @@ fn render_monitor_configs(
         .map(|(m, _)| logical_size(m).1)
         .max()
         .unwrap_or(0);
-    let mut main_monitor_counter = 0;
 
+    for (monitor, r#type) in all_monitors {
+        // read_monitors lässt nur Monitore mit Modi durch
+        let mode = monitor.native_mode().expect("monitor has modes");
+        let mut monitor_settings = MonitorSettings::new(monitor, mode);
+        if *r#type == MonitorType::Disabled {
+            monitor_settings.disable();
+            writeln!(out, "{monitor_settings}").unwrap();
+            continue;
+        }
+        // Skalierung hängt am Panel, nicht daran, ob es Workspaces bekommt
+        let scale = scale_of(monitor);
+        monitor_settings.set_scale(scale.config_string());
+        let (width, height) = logical_size(monitor);
+        monitor_settings.set_position(offset, alignment.y(max_height, height));
+        offset += width;
+        writeln!(out, "{monitor_settings}").unwrap();
+    }
+    out
+}
+
+/// Schreibt Monitore, Workspace-Regeln und Keybinds (ohne Dateien anzufassen)
+fn render_monitor_configs(
+    settings: &mut impl Write,
+    all_monitors: &mut [(Monitor, MonitorType)],
+    config: &Config,
+    alignment: Alignment,
+    scale_of: impl Fn(&Monitor) -> Scale,
+) {
+    normalize_types(all_monitors, config);
+
+    let mut main_monitor_counter = 0;
     writeln!(settings, "local monitor_list = {{").unwrap();
     for (monitor, _) in all_monitors
         .iter()
@@ -261,23 +305,12 @@ fn render_monitor_configs(
     }
     writeln!(settings, "}}\n").unwrap();
 
-    for (monitor, r#type) in all_monitors {
-        // read_monitors lässt nur Monitore mit Modi durch
-        let mode = monitor.native_mode().expect("monitor has modes");
-        let mut monitor_settings = MonitorSettings::new(monitor, mode);
-        if *r#type == MonitorType::Disabled {
-            monitor_settings.disable();
-            writeln!(settings, "{monitor_settings}").unwrap();
-            continue;
-        }
-        // Skalierung hängt am Panel, nicht daran, ob es Workspaces bekommt
-        let scale = scale_of(monitor);
-        monitor_settings.set_scale(scale.config_string());
-        let (width, height) = logical_size(monitor);
-        monitor_settings.set_position(offset, alignment.y(max_height, height));
-        offset += width;
-        writeln!(settings, "{monitor_settings}").unwrap();
-    }
+    write!(
+        settings,
+        "{}",
+        render_blocks(all_monitors, alignment, scale_of)
+    )
+    .unwrap();
 
     write_workspace_rules(settings, main_monitor_counter);
 }

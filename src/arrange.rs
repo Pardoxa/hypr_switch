@@ -16,8 +16,12 @@ use ratatui::{
     widgets::{Block, BorderType, Paragraph, Wrap},
 };
 
+use std::cell::Cell;
 use std::io::IsTerminal;
 use std::ops::Deref;
+use std::process::Command;
+use std::rc::Rc;
+use std::time::{Duration, Instant};
 
 use crate::domain::{Alignment, Scale, auto_scale};
 use crate::overlay::{self, Overlay};
@@ -84,8 +88,142 @@ struct App {
     /// Ausrichtung des Monitor-Satzes (gespeichert erst mit Enter)
     alignment: Alignment,
     initial_alignment: Alignment,
-    /// "Scale wirkt erst nach Enter" nur einmal zeigen
-    scale_hinted: bool,
+    config: Config,
+    preview: Preview,
+}
+
+/// Wie lange keine Taste kommen darf, bevor die Vorschau gesendet wird
+const DEBOUNCE: Duration = Duration::from_millis(150);
+
+/// Schickt Monitor-Blöcke an Hyprland (austauschbar, damit Tests nichts senden)
+type Sender = Box<dyn FnMut(&str) -> Result<(), String>>;
+
+struct Preview {
+    send: Sender,
+    /// Zuletzt gesendete (oder beim Start geltende) Blöcke
+    last_sent: Option<String>,
+    /// Wurde schon einmal etwas versucht zu senden? Dann muss `reload` zurücksetzen.
+    dirty: Rc<Cell<bool>>,
+    /// Einmaliger Hinweis schon gezeigt
+    hinted: bool,
+}
+
+impl Preview {
+    fn new(send: Sender, dirty: Rc<Cell<bool>>) -> Self {
+        Self {
+            send,
+            last_sent: None,
+            dirty,
+            hinted: false,
+        }
+    }
+}
+
+/// Stellt beim Verlassen (auch bei Panic) den Startzustand wieder her, wenn
+/// vorgeschaut, aber nicht übernommen wurde
+struct ReloadGuard {
+    dirty: Rc<Cell<bool>>,
+    reload: Box<dyn FnMut()>,
+}
+
+impl Drop for ReloadGuard {
+    fn drop(&mut self) {
+        if self.dirty.replace(false) {
+            (self.reload)();
+        }
+    }
+}
+
+/// Wie lange noch auf weitere Tasten warten? `None`: nichts zu senden
+fn debounce_remaining(pending_since: Option<Instant>, now: Instant) -> Option<Duration> {
+    pending_since.map(|since| DEBOUNCE.saturating_sub(now.saturating_duration_since(since)))
+}
+
+/// Eltern-PID aus dem Inhalt von `/proc/<pid>/stat` (der Name steht in Klammern
+/// und darf Leerzeichen enthalten)
+fn parent_pid(stat: &str) -> Option<u32> {
+    stat.rsplit_once(')')?
+        .1
+        .split_whitespace()
+        .nth(1)?
+        .parse()
+        .ok()
+}
+
+/// Alle `"pid": N` aus `hyprctl clients -j`
+fn client_pids(json: &str) -> Vec<u32> {
+    json.split("\"pid\":")
+        .skip(1)
+        .filter_map(|rest| {
+            let digits: String = rest
+                .trim_start()
+                .chars()
+                .take_while(char::is_ascii_digit)
+                .collect();
+            digits.parse().ok()
+        })
+        .collect()
+}
+
+/// Das Terminal-Fenster: der erste Vorfahre (oder wir selbst), der ein Fenster hat
+fn terminal_pid(
+    start: u32,
+    parent_of: impl Fn(u32) -> Option<u32>,
+    clients: &[u32],
+) -> Option<u32> {
+    let mut pid = start;
+    // Obergrenze gegen Schleifen
+    for _ in 0..64 {
+        if clients.contains(&pid) {
+            return Some(pid);
+        }
+        pid = parent_of(pid).filter(|p| *p > 1)?;
+    }
+    None
+}
+
+fn find_terminal_pid() -> Option<u32> {
+    let out = Command::new("hyprctl")
+        .args(["clients", "-j"])
+        .output()
+        .ok()?;
+    let clients = client_pids(&String::from_utf8_lossy(&out.stdout));
+    terminal_pid(
+        std::process::id(),
+        |pid| parent_pid(&std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?),
+        &clients,
+    )
+}
+
+/// Der echte Weg: `hyprctl eval`, danach das Terminal wieder fokussieren
+/// (`follow_mouse` könnte den Fokus sonst auf ein anderes Fenster verschoben haben)
+fn hyprctl_sender(terminal: Option<u32>) -> Sender {
+    Box::new(move |blocks| {
+        let out = Command::new("hyprctl")
+            .args(["eval", blocks])
+            .output()
+            .map_err(|e| format!("hyprctl nicht ausführbar: {e}"));
+        if let Some(pid) = terminal {
+            let _ = Command::new("hyprctl")
+                .args([
+                    "dispatch",
+                    &format!("hl.dsp.focus({{ window = \"pid:{pid}\" }})"),
+                ])
+                .output();
+        }
+        let out = out?;
+        if out.status.success() {
+            Ok(())
+        } else {
+            let text = String::from_utf8_lossy(&out.stdout);
+            let text = if text.trim().is_empty() {
+                String::from_utf8_lossy(&out.stderr)
+            } else {
+                text
+            };
+            Err(text.trim().to_owned())
+        }
+    })
 }
 
 enum Outcome {
@@ -123,6 +261,17 @@ pub fn run(config: &Config, reverse: bool, direction: Option<Direction>) {
         entry.off = crate::laptop_should_be_off(&entry.monitor, any_external);
     }
 
+    // Vor ratatui::init anlegen, damit der Guard nach dem Terminal aufräumt
+    let dirty = Rc::new(Cell::new(false));
+    let guard = ReloadGuard {
+        dirty: dirty.clone(),
+        reload: Box::new(|| {
+            let _ = Command::new("hyprctl").arg("reload").output();
+        }),
+    };
+    app.config = config.clone();
+    app.preview = Preview::new(hyprctl_sender(find_terminal_pid()), dirty.clone());
+    app.arm_preview();
     let mut terminal = ratatui::init();
     // Erst nach ratatui::init, das selbst einen Panic-Hook setzt: Panics im
     // Overlay-Thread dürfen das Terminal nicht zurücksetzen
@@ -133,7 +282,15 @@ pub fn run(config: &Config, reverse: bool, direction: Option<Direction>) {
     ratatui::restore();
 
     match outcome {
-        Outcome::Apply => app.apply(config),
+        Outcome::Apply => {
+            // Die Vorschau gilt jetzt, kein Reload
+            dirty.set(false);
+            app.apply(config)
+        }
+        Outcome::Cancel if dirty.get() => {
+            drop(guard);
+            println!("Verworfen, Startzustand wiederhergestellt")
+        }
         Outcome::Cancel if start_order.is_some() => {
             println!("Abgebrochen. Die Startanordnung ist schon angewendet, sonst nichts geändert.")
         }
@@ -215,7 +372,8 @@ impl App {
             reverse,
             alignment,
             initial_alignment: alignment,
-            scale_hinted: false,
+            config: Config::default(),
+            preview: Preview::new(Box::new(|_| Ok(())), Rc::default()),
             message: None,
         };
         let messages: Vec<String> = start_order
@@ -300,17 +458,12 @@ impl App {
 
     fn after_scale_change(&mut self) {
         let entry = &self.entries[self.selected];
-        self.message = if entry.off {
-            Some(format!(
+        self.message = entry.off.then(|| {
+            format!(
                 "{} ist aus, Scale gilt beim nächsten Einschalten",
                 entry.label
-            ))
-        } else if !self.scale_hinted {
-            Some("Scale wirkt erst nach Enter".to_owned())
-        } else {
-            None
-        };
-        self.scale_hinted = true;
+            )
+        });
     }
 
     /// Ausrichtung wechseln: `up` = Richtung "oben bündig"; an den Enden bleibt sie.
@@ -330,17 +483,97 @@ impl App {
     }
 
     fn event_loop(&mut self, terminal: &mut DefaultTerminal) -> Outcome {
+        // Seit wann gibt es eine ungesendete Änderung? (Entprellen)
+        let mut pending: Option<Instant> = None;
         loop {
             terminal
                 .draw(|frame| self.draw(frame))
                 .expect("could not draw terminal");
+            if let Some(wait) = debounce_remaining(pending, Instant::now())
+                && !event::poll(wait).expect("could not read terminal event")
+            {
+                self.flush_preview();
+                pending = None;
+                continue;
+            }
             if let Event::Key(key) = event::read().expect("could not read terminal event")
                 && key.kind == KeyEventKind::Press
-                && let Some(outcome) = self.handle_key(key)
             {
-                return outcome;
+                if let Some(outcome) = self.handle_key(key) {
+                    return outcome;
+                }
+                pending = Some(Instant::now());
             }
         }
+    }
+
+    /// Schickt die Monitor-Blöcke an Hyprland, wenn sie sich seit dem letzten
+    /// Senden geändert haben
+    fn flush_preview(&mut self) {
+        let blocks = self.blocks();
+        if self.preview.last_sent.as_deref() == Some(blocks.as_str()) {
+            return;
+        }
+        self.preview.dirty.set(true);
+        match (self.preview.send)(&blocks) {
+            Ok(()) => {
+                self.preview.last_sent = Some(blocks);
+                if !self.preview.hinted {
+                    self.preview.hinted = true;
+                    self.message = Some(
+                        "Vorschau aktiv – Enter übernimmt, Esc stellt den Startzustand wieder her"
+                            .to_owned(),
+                    );
+                }
+            }
+            Err(err) => {
+                self.message = Some(format!(
+                    "Vorschau fehlgeschlagen: {err} – Enter speichert trotzdem"
+                ));
+            }
+        }
+    }
+
+    /// Die Blöcke für den aktuellen Zustand (wie sie in die Config kämen)
+    fn blocks(&self) -> String {
+        let (mut monitors, scale_of) = self.monitors_and_scales();
+        crate::render_monitor_blocks(&mut monitors, &self.config, self.alignment, scale_of)
+    }
+
+    /// Ab jetzt zählt der aktuelle Zustand als schon gesendet (= Startzustand)
+    fn arm_preview(&mut self) {
+        self.preview.last_sent = Some(self.blocks());
+    }
+
+    fn monitors_and_scales(
+        &self,
+    ) -> (
+        Vec<(Monitor, MonitorType)>,
+        impl Fn(&Monitor) -> Scale + use<>,
+    ) {
+        let scales: Vec<(String, Scale)> = self
+            .entries
+            .iter()
+            .map(|e| (e.monitor.name().to_owned(), e.scale))
+            .collect();
+        let monitors = self
+            .entries
+            .iter()
+            .map(|e| {
+                let r#type = match (e.is_laptop(), e.off) {
+                    (true, true) => MonitorType::Disabled,
+                    (true, false) => MonitorType::Sub,
+                    (false, _) => MonitorType::Main,
+                };
+                (e.monitor.clone(), r#type)
+            })
+            .collect();
+        (monitors, move |m: &Monitor| {
+            scales
+                .iter()
+                .find(|(name, _)| name == m.name())
+                .map_or_else(|| auto_scale(m), |(_, s)| *s)
+        })
     }
 
     fn handle_key(&mut self, key: KeyEvent) -> Option<Outcome> {
@@ -451,7 +684,9 @@ impl App {
     fn draw(&self, frame: &mut Frame) {
         let area = frame.area();
         if area.height < MIN_HEIGHT {
-            let text = format!("Fenster zu klein (mind. {MIN_HEIGHT} Zeilen) – Esc/q beendet");
+            let text = format!(
+                "Fenster zu klein (mind. {MIN_HEIGHT} Zeilen) – „-“ verkleinert den Scale, Esc stellt zurück"
+            );
             frame.render_widget(
                 Paragraph::new(text).centered().wrap(Wrap { trim: true }),
                 area,
@@ -556,7 +791,7 @@ impl App {
             Line::from("←/→ auswählen   Shift+←/→ oder Leertaste+←/→ verschieben".dim()),
             Line::from("+/- Scale   a auto   ↑/↓ Ausrichtung   L, 1, 2, … tippen".dim()),
             Line::from(vec![
-                "Enter übernehmen   Esc/q abbrechen   ".dim(),
+                "Enter übernehmen   Esc/q verwerfen   ".dim(),
                 "o Nummern auf den Monitoren: ".dim(),
                 if self.overlay.is_some() {
                     "an".green()
@@ -736,31 +971,8 @@ impl App {
         if !externals.is_empty() {
             order::save_alignment(&externals, self.alignment);
         }
-        let alignment = self.alignment;
-        let scales: Vec<(String, Scale)> = self
-            .entries
-            .iter()
-            .map(|e| (e.monitor.name().to_owned(), e.scale))
-            .collect();
-
-        let mut monitors: Vec<(Monitor, MonitorType)> = self
-            .entries
-            .into_iter()
-            .map(|e| {
-                let r#type = match (e.is_laptop(), e.off) {
-                    (true, true) => MonitorType::Disabled,
-                    (true, false) => MonitorType::Sub,
-                    (false, _) => MonitorType::Main,
-                };
-                (e.monitor, r#type)
-            })
-            .collect();
-        crate::write_monitor_configs_with(&mut monitors, config, alignment, |m| {
-            scales
-                .iter()
-                .find(|(name, _)| name == m.name())
-                .map_or_else(|| auto_scale(m), |(_, s)| *s)
-        });
+        let (mut monitors, scale_of) = self.monitors_and_scales();
+        crate::write_monitor_configs_with(&mut monitors, config, self.alignment, scale_of);
         println!("Übernommen: {order}");
     }
 }
@@ -978,7 +1190,7 @@ Monitor DP-6 (ID 2):
         assert_eq!(app.message.as_deref(), Some("2: kleinster Scale (1)"));
         key(&mut app, KeyCode::Char('+'));
         assert!(app.entries[0].scale > Scale::ONE);
-        assert_eq!(app.message.as_deref(), Some("Scale wirkt erst nach Enter"));
+        assert_eq!(app.message, None);
         assert!(app.is_changed());
         for _ in 0..200 {
             key(&mut app, KeyCode::Char('='));
@@ -1097,9 +1309,11 @@ Monitor DP-6 (ID 2):
         assert!(text.contains("×1.67 → 2304x1296") || text.contains("×1.6 → 2400x1350"));
         assert!(text.contains("auto: 1.67"), "{text}");
         assert!(text.contains("(auto)"), "{text}");
-        let small = render(&app, 80, 15).join("\n");
+        let small = render(&app, 120, 15).join("\n");
         assert!(
-            small.contains("Fenster zu klein (mind. 16 Zeilen) – Esc/q beendet"),
+            small.contains(
+                "Fenster zu klein (mind. 16 Zeilen) – „-“ verkleinert den Scale, Esc stellt zurück"
+            ),
             "{small}"
         );
         let min = render(&app, 120, 16).join("\n");
@@ -1123,5 +1337,148 @@ Monitor DP-6 (ID 2):
             app.message.as_deref(),
             Some("L ist aus, Scale gilt beim nächsten Einschalten")
         );
+    }
+
+    /// App mit einem Sender, der nur aufschreibt, was gesendet würde
+    fn previewing(app: App) -> (App, Rc<std::cell::RefCell<Vec<String>>>) {
+        let sent = Rc::new(std::cell::RefCell::new(Vec::new()));
+        let log = sent.clone();
+        let mut app = app;
+        app.preview = Preview::new(
+            Box::new(move |blocks| {
+                log.borrow_mut().push(blocks.to_owned());
+                Ok(())
+            }),
+            Rc::default(),
+        );
+        app.arm_preview();
+        (app, sent)
+    }
+
+    #[test]
+    fn preview_sends_only_on_geometry_change() {
+        let (mut app, sent) = previewing(dock());
+        // Nur Auswahl: gleiche Blöcke, nichts senden
+        key(&mut app, KeyCode::Right);
+        app.flush_preview();
+        assert!(sent.borrow().is_empty());
+        assert!(!app.preview.dirty.get());
+        // Scale
+        key(&mut app, KeyCode::Char('+'));
+        app.flush_preview();
+        assert_eq!(sent.borrow().len(), 1);
+        assert!(sent.borrow()[0].contains("hl.monitor"));
+        assert!(app.preview.dirty.get());
+        assert!(
+            app.message
+                .as_deref()
+                .unwrap()
+                .starts_with("Vorschau aktiv")
+        );
+        // Unverändert: nicht noch einmal
+        app.flush_preview();
+        assert_eq!(sent.borrow().len(), 1);
+        // Ausrichtung
+        key(&mut app, KeyCode::Down);
+        app.flush_preview();
+        assert_eq!(sent.borrow().len(), 2);
+        // Reihenfolge verschieben
+        key(&mut app, KeyCode::Left);
+        app.step(1, true);
+        app.flush_preview();
+        assert_eq!(sent.borrow().len(), 3);
+        // Zurück auf den Startzustand wird auch gesendet (letztes Senden war anders)
+        let before = sent.borrow()[0].clone();
+        assert_ne!(before, sent.borrow()[2]);
+    }
+
+    #[test]
+    fn preview_waits_for_complete_typed_order() {
+        let (mut app, sent) = previewing(dock());
+        let labels: Vec<char> = app.entries.iter().map(|e| e.label).collect();
+        for l in labels.iter().rev().take(labels.len() - 1) {
+            key(&mut app, KeyCode::Char(*l));
+            app.flush_preview();
+        }
+        assert!(sent.borrow().is_empty());
+        key(&mut app, KeyCode::Char(labels[0]));
+        app.flush_preview();
+        assert_eq!(sent.borrow().len(), 1);
+    }
+
+    #[test]
+    fn preview_error_is_shown_and_retried() {
+        let mut app = dock();
+        app.preview = Preview::new(Box::new(|_| Err("kaputt".to_owned())), Rc::default());
+        app.arm_preview();
+        key(&mut app, KeyCode::Char('+'));
+        app.flush_preview();
+        assert_eq!(
+            app.message.as_deref(),
+            Some("Vorschau fehlgeschlagen: kaputt – Enter speichert trotzdem")
+        );
+        // nicht als gesendet gemerkt
+        assert_ne!(app.preview.last_sent, Some(app.blocks()));
+        assert!(app.preview.dirty.get());
+    }
+
+    #[test]
+    fn preview_matches_written_blocks() {
+        let app = dock();
+        let blocks = app.blocks();
+        assert_eq!(blocks.matches("hl.monitor").count(), app.entries.len());
+        assert!(!blocks.contains("hl.bind"));
+    }
+
+    #[test]
+    fn debounce_waits_until_quiet() {
+        let t = Instant::now();
+        assert_eq!(debounce_remaining(None, t), None);
+        assert_eq!(debounce_remaining(Some(t), t), Some(DEBOUNCE));
+        assert_eq!(
+            debounce_remaining(Some(t), t + Duration::from_millis(100)),
+            Some(Duration::from_millis(50))
+        );
+        assert_eq!(
+            debounce_remaining(Some(t), t + Duration::from_millis(400)),
+            Some(Duration::ZERO)
+        );
+    }
+
+    #[test]
+    fn guard_reloads_only_when_previewed() {
+        let reloads = Rc::new(Cell::new(0));
+        let make = |dirty: Rc<Cell<bool>>| {
+            let reloads = reloads.clone();
+            ReloadGuard {
+                dirty,
+                reload: Box::new(move || reloads.set(reloads.get() + 1)),
+            }
+        };
+        drop(make(Rc::new(Cell::new(false))));
+        assert_eq!(reloads.get(), 0);
+        drop(make(Rc::new(Cell::new(true))));
+        assert_eq!(reloads.get(), 1);
+        // Übernommen: run setzt dirty zurück
+        let dirty = Rc::new(Cell::new(true));
+        let guard = make(dirty.clone());
+        dirty.set(false);
+        drop(guard);
+        assert_eq!(reloads.get(), 1);
+    }
+
+    #[test]
+    fn finds_terminal_window_up_the_process_chain() {
+        let json = r#"[{"pid": 10, "x": 1}, {"pid":  20}]"#;
+        assert_eq!(client_pids(json), vec![10, 20]);
+        let parent = |p: u32| match p {
+            300 => Some(200),
+            200 => Some(20),
+            20 => Some(1),
+            _ => None,
+        };
+        assert_eq!(terminal_pid(300, parent, &[10, 20]), Some(20));
+        assert_eq!(terminal_pid(300, parent, &[10]), None);
+        assert_eq!(parent_pid("42 (my (cmd) x) S 7 42 42"), Some(7));
     }
 }
