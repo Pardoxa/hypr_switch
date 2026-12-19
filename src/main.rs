@@ -196,7 +196,20 @@ pub fn laptop_should_be_off(laptop: &Monitor, any_external: bool) -> bool {
 pub fn write_monitor_configs(all_monitors: &mut [(Monitor, MonitorType)], config: &Config) {
     let file = std::fs::File::create(TMP_CURRENT_CONF.deref()).unwrap();
     let mut settings = BufWriter::new(file);
-    render_monitor_configs(&mut settings, all_monitors, config);
+    let externals: Vec<Monitor> = all_monitors
+        .iter()
+        .map(|(m, _)| m)
+        .filter(|m| !m.is_laptop())
+        .cloned()
+        .collect();
+    let alignment = order::stored_alignment(&externals);
+    render_monitor_configs(
+        &mut settings,
+        all_monitors,
+        config,
+        alignment,
+        order::effective_scale,
+    );
     drop(settings);
     std::fs::rename(TMP_CURRENT_CONF.deref(), CURRENT_CONF.deref()).unwrap();
 }
@@ -206,6 +219,8 @@ fn render_monitor_configs(
     settings: &mut impl Write,
     all_monitors: &mut [(Monitor, MonitorType)],
     config: &Config,
+    alignment: Alignment,
+    scale_of: impl Fn(&Monitor) -> Scale,
 ) {
     if config.ignore_monitor_type {
         all_monitors
@@ -223,6 +238,17 @@ fn render_monitor_configs(
     }
 
     let mut offset = 0;
+    // Größte logische Höhe der eingeschalteten Monitore (für die Ausrichtung)
+    let logical_size = |monitor: &Monitor| {
+        let mode = monitor.native_mode().expect("monitor has modes");
+        scale_of(monitor).logical(u32::from(mode.x), u32::from(mode.y))
+    };
+    let max_height = all_monitors
+        .iter()
+        .filter(|(_, t)| *t != MonitorType::Disabled)
+        .map(|(m, _)| logical_size(m).1)
+        .max()
+        .unwrap_or(0);
     let mut main_monitor_counter = 0;
 
     writeln!(settings, "local monitor_list = {{").unwrap();
@@ -244,16 +270,12 @@ fn render_monitor_configs(
             writeln!(settings, "{monitor_settings}").unwrap();
             continue;
         }
-        // Skalierung hängt am Panel, nicht daran, ob es Workspaces bekommt:
-        // auch allein bleibt der Laptop bei Scale 2
-        let mut offset_denominator = 1;
-        if monitor.is_laptop() {
-            monitor_settings.set_scale("2".to_owned());
-            offset_denominator = 2;
-        }
-
-        monitor_settings.set_position_offset_x(offset);
-        offset += monitor_settings.offset_for_next_monitor() / offset_denominator;
+        // Skalierung hängt am Panel, nicht daran, ob es Workspaces bekommt
+        let scale = scale_of(monitor);
+        monitor_settings.set_scale(scale.config_string());
+        let (width, height) = logical_size(monitor);
+        monitor_settings.set_position(offset, alignment.y(max_height, height));
+        offset += width;
         writeln!(settings, "{monitor_settings}").unwrap();
     }
 
@@ -527,7 +549,13 @@ mod tests {
 
     fn render(monitors: &mut [(Monitor, MonitorType)]) -> String {
         let mut out = Vec::new();
-        render_monitor_configs(&mut out, monitors, &Config::default());
+        render_monitor_configs(
+            &mut out,
+            monitors,
+            &Config::default(),
+            Alignment::Top,
+            auto_scale,
+        );
         String::from_utf8(out).unwrap()
     }
 
@@ -584,6 +612,50 @@ mod tests {
             out.contains(r#"ALT + 4", hl.dsp.focus({ workspace = "10" })"#),
             "{out}"
         );
+    }
+
+    fn positions(alignment: Alignment) -> String {
+        let mut monitors = monitors(
+            "Monitor DP-1 (ID 0):\n\t3840x2160@60.00000 at 0x0\n\tavailableModes: 3840x2160@60.00Hz
+Monitor DP-2 (ID 1):\n\t1920x1080@60.00000 at 0x0\n\tavailableModes: 1920x1080@60.00Hz",
+        );
+        let mut out = Vec::new();
+        let scale = |m: &Monitor| {
+            if m.name() == "DP-1" {
+                Scale(180)
+            } else {
+                Scale(120)
+            }
+        };
+        render_monitor_configs(
+            &mut out,
+            &mut monitors,
+            &Config::default(),
+            alignment,
+            scale,
+        );
+        String::from_utf8(out).unwrap()
+    }
+
+    #[test]
+    fn alignment_sets_y_position() {
+        // 4K mit 1.5 = 2560x1440 neben 1080p: x = 2560, Höhenunterschied 360
+        for (alignment, y) in [
+            (Alignment::Top, 0),
+            (Alignment::Center, 180),
+            (Alignment::Bottom, 360),
+        ] {
+            let config = positions(alignment);
+            assert!(config.contains(r#"position = "0x0""#), "{config}");
+            assert!(
+                config.contains(&format!(r#"position = "2560x{y}""#)),
+                "{config}"
+            );
+            assert!(
+                config.contains(r#"scale = "1.5""#) || config.contains(r#"scale = "1.500000""#),
+                "{config}"
+            );
+        }
     }
 
     #[test]

@@ -1,7 +1,7 @@
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 
-use crate::domain::Monitor;
+use crate::domain::{Alignment, Monitor, Scale, auto_scale};
 
 /// Speichert pro Monitor-Kombination, welche Permutation zuletzt gewählt wurde
 /// und (optional) an welcher Stelle der Laptop-Bildschirm steht.
@@ -16,6 +16,13 @@ struct OrderState {
     /// Fehlt der Eintrag, entscheidet `--direction`.
     #[serde(default)]
     laptop_positions: BTreeMap<String, usize>,
+    /// Von Hand gewählte Scales pro Monitor (Identität), als Dezimalzahl.
+    /// Nur Abweichungen vom automatischen Wert, sonst fehlt der Eintrag.
+    #[serde(default)]
+    scales: BTreeMap<String, f64>,
+    /// Vertikale Ausrichtung pro Monitor-Satz (wie `orders`). Fehlt sie: oben bündig.
+    #[serde(default)]
+    alignments: BTreeMap<String, Alignment>,
 }
 
 fn state_path() -> PathBuf {
@@ -74,6 +81,61 @@ fn plain_changes(n: usize) -> Vec<Vec<usize>> {
 /// ergeben sich die Nummern 1, 2, 3, ... in `arrange`.
 pub fn sort_externals(monitors: &mut [Monitor]) {
     monitors.sort_by(|a, b| (a.identity(), a.name()).cmp(&(b.identity(), b.name())));
+}
+
+/// Scale, mit dem der Monitor betrieben wird: der gespeicherte, wenn er zur
+/// nativen Auflösung passt, sonst der automatische.
+pub fn effective_scale(monitor: &Monitor) -> Scale {
+    let auto = auto_scale(monitor);
+    let Some(mode) = monitor.native_mode() else {
+        return auto;
+    };
+    load_state()
+        .scales
+        .get(monitor.identity())
+        .map(|&v| Scale::from_f64(v))
+        .filter(|s| s.is_valid(u32::from(mode.x), u32::from(mode.y)))
+        .unwrap_or(auto)
+}
+
+/// Speichert den Scale eines Monitors. Entspricht er dem automatischen Wert,
+/// wird der Eintrag stattdessen gelöscht.
+#[allow(dead_code)] // wird erst vom TUI (AP2) benutzt
+pub fn set_scale(monitor: &Monitor, scale: Scale) {
+    if scale == auto_scale(monitor) {
+        return clear_scale(monitor);
+    }
+    let mut state = load_state();
+    state
+        .scales
+        .insert(monitor.identity().to_owned(), scale.as_f64());
+    save_state(&state);
+}
+
+/// Löscht den gespeicherten Scale, danach gilt wieder der automatische.
+#[allow(dead_code)] // wird erst vom TUI (AP2) benutzt
+pub fn clear_scale(monitor: &Monitor) {
+    let mut state = load_state();
+    if state.scales.remove(monitor.identity()).is_some() {
+        save_state(&state);
+    }
+}
+
+/// Gespeicherte Ausrichtung für diese externen Monitore (Standard: oben bündig).
+pub fn stored_alignment(externals: &[Monitor]) -> Alignment {
+    load_state()
+        .alignments
+        .get(&key(externals))
+        .copied()
+        .unwrap_or_default()
+}
+
+/// Speichert die Ausrichtung für diese externen Monitore.
+#[allow(dead_code)] // wird erst vom TUI (AP2) benutzt
+pub fn save_alignment(externals: &[Monitor], alignment: Alignment) {
+    let mut state = load_state();
+    state.alignments.insert(key(externals), alignment);
+    save_state(&state);
 }
 
 /// Gespeicherte Stelle des Laptops für diese externen Monitore.

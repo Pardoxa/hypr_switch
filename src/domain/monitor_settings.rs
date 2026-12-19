@@ -18,19 +18,9 @@ pub struct MonitorSettings {
 }
 
 impl MonitorSettings {
-    /// The additional offset for the next monitor
-    pub fn offset_for_next_monitor(&self) -> u32 {
-        if let Some((x, _)) = self.mode.trim_start().split_once('x') {
-            x.parse().expect("unable to parse x coordinate")
-        } else {
-            panic!("No x coordinate found");
-        }
-    }
-
-    /// Sets an offset where y is not offset
-    /// and x is offset by the given amount
-    pub fn set_position_offset_x(&mut self, x: u32) {
-        self.position = format!("{x}x0");
+    /// Position in logischen Pixeln
+    pub fn set_position(&mut self, x: u32, y: u32) {
+        self.position = format!("{x}x{y}");
     }
 
     pub fn new(monitor: &Monitor, best_mode: MonitorMode) -> Self {

@@ -40,13 +40,12 @@ impl Entry {
         self.label == LAPTOP_LABEL
     }
 
-    /// Breite auf dem Bildschirm in logischen Pixeln (der Laptop läuft mit Scale 2)
+    /// Breite auf dem Bildschirm in logischen Pixeln (mit dem wirksamen Scale)
     fn logical_width(&self) -> u32 {
-        let width = self
-            .monitor
-            .native_mode()
-            .map_or(1920, |mode| u32::from(mode.x));
-        if self.is_laptop() { width / 2 } else { width }
+        self.monitor.native_mode().map_or(1920, |mode| {
+            let (x, y) = (u32::from(mode.x), u32::from(mode.y));
+            order::effective_scale(&self.monitor).logical(x, y).0
+        })
     }
 }
 

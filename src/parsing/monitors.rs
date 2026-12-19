@@ -25,6 +25,8 @@ pub fn parse_monitors(to_parse: &str) -> Vec<Monitor> {
             let mut disabled = false;
             let mut description = String::new();
             let mut preferred_mode = None;
+            let mut physical_size = None;
+            let mut current_scale = None;
             for (i, line) in rest.lines().enumerate() {
                 let line = line.trim_start();
                 // Zweite Zeile: "2560x1440@144.00200 at 0x0"
@@ -41,6 +43,18 @@ pub fn parse_monitors(to_parse: &str) -> Vec<Monitor> {
                 }
                 if let Some(disabled_str) = line.strip_prefix("disabled: ") {
                     disabled = disabled_str.trim() == "true";
+                    continue;
+                }
+                if let Some(size) = line.strip_prefix("physical size (mm): ") {
+                    physical_size = size
+                        .trim()
+                        .split_once('x')
+                        .and_then(|(w, h)| Some((w.parse().ok()?, h.parse().ok()?)))
+                        .filter(|&(w, h)| w > 0 && h > 0);
+                    continue;
+                }
+                if let Some(scale) = line.strip_prefix("scale: ") {
+                    current_scale = scale.trim().parse().ok().map(Scale::from_f64);
                     continue;
                 }
                 if let Some(vrr_str) = line.strip_prefix("vrr: ") {
@@ -73,6 +87,8 @@ pub fn parse_monitors(to_parse: &str) -> Vec<Monitor> {
                 description,
                 preferred_mode,
                 disabled,
+                physical_size,
+                current_scale,
             )
         })
         .collect();
@@ -132,6 +148,26 @@ mod tests {
             monitors[0].monitor_resolution_and_speed_string(mode),
             "2560x1440@144.00Hz"
         );
+    }
+
+    #[test]
+    fn parses_physical_size_and_scale() {
+        let monitors = parse_monitors(
+            "Monitor DP-1 (ID 0):
+\t3840x2160@60.00000 at 0x0
+\tphysical size (mm): 598x336
+\tscale: 1.67
+\tavailableModes: 3840x2160@60.00Hz
+Monitor DP-2 (ID 1):
+\t1920x1080@60.00000 at 0x0
+\tphysical size (mm): 0x0
+\tscale: 1.00
+\tavailableModes: 1920x1080@60.00Hz",
+        );
+        assert_eq!(monitors[0].physical_size(), Some((598, 336)));
+        assert_eq!(monitors[0].current_scale(), Some(Scale(200)));
+        assert_eq!(monitors[1].physical_size(), None);
+        assert_eq!(monitors[1].current_scale(), Some(Scale(120)));
     }
 
     #[test]

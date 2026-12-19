@@ -14,6 +14,10 @@ pub struct Monitor {
     /// Erster Eintrag aus availableModes: der bevorzugte (native) Modus
     preferred_mode: Option<MonitorMode>,
     disabled: bool,
+    /// Physische Größe in mm (None bei `0x0`, z.B. Beamer oder kaputtem EDID)
+    physical_size: Option<(u32, u32)>,
+    /// Scale, den Hyprland gerade benutzt
+    current_scale: Option<Scale>,
 }
 
 impl Monitor {
@@ -27,6 +31,8 @@ impl Monitor {
         description: String,
         preferred_mode: Option<MonitorMode>,
         disabled: bool,
+        physical_size: Option<(u32, u32)>,
+        current_scale: Option<Scale>,
     ) -> Self {
         Self {
             name,
@@ -37,7 +43,17 @@ impl Monitor {
             description,
             preferred_mode,
             disabled,
+            physical_size,
+            current_scale,
         }
+    }
+
+    pub fn physical_size(&self) -> Option<(u32, u32)> {
+        self.physical_size
+    }
+
+    pub fn current_scale(&self) -> Option<Scale> {
+        self.current_scale
     }
 
     /// Auflösung, mit der der Monitor betrieben wird: die native (von Hyprland
