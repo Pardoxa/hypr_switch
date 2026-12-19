@@ -63,13 +63,20 @@ pub fn auto_scale(monitor: &Monitor) -> Scale {
     if monitor.is_laptop() {
         return Scale(240);
     }
-    let (Some((w_mm, h_mm)), Some(mode)) = (monitor.physical_size(), monitor.native_mode()) else {
+    let (Some((w_mm, h_mm)), Some((w, h))) = (monitor.physical_size(), monitor.native_size())
+    else {
         return Scale::ONE;
     };
-    let (w, h) = (u32::from(mode.x), u32::from(mode.y));
     let diagonal_px = f64::from(w * w + h * h).sqrt();
     let diagonal_mm = f64::from(w_mm * w_mm + h_mm * h_mm).sqrt();
+    // Unter 10 Zoll ist bei einem Monitor das EDID unplausibel (z.B. cm statt mm)
+    if diagonal_mm < 254.0 {
+        return Scale::ONE;
+    }
     let target = diagonal_px / (diagonal_mm / 25.4) / 96.0;
+    if target < 1.2 {
+        return Scale::ONE;
+    }
     NICE_SCALES
         .iter()
         .map(|&n| Scale(n))
@@ -84,6 +91,7 @@ pub fn auto_scale(monitor: &Monitor) -> Scale {
 
 /// Wie die Monitore eines Satzes mit unterschiedlicher Höhe zueinander stehen
 #[derive(serde::Serialize, serde::Deserialize, Default, PartialEq, Eq, Debug, Clone, Copy)]
+#[serde(rename_all = "lowercase")]
 pub enum Alignment {
     #[default]
     Top,
@@ -127,6 +135,9 @@ mod tests {
         assert_eq!(auto("DP-1", "1920x1080", "531x299"), Scale(120));
         assert_eq!(auto("DP-1", "1920x1080", ""), Scale(120));
         assert_eq!(auto("DP-1", "1920x1080", "0x0"), Scale(120));
+        assert_eq!(auto("DP-1", "2560x1440", "597x336"), Scale(120));
+        assert_eq!(auto("DP-1", "3440x1440", "800x335"), Scale(120));
+        assert_eq!(auto("DP-1", "3840x2160", "60x34"), Scale(120));
         assert_eq!(auto("eDP-1", "2880x1800", "300x190"), Scale(240));
     }
 

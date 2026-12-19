@@ -66,6 +66,11 @@ impl Monitor {
             .or_else(|| self.modes.last().copied())
     }
 
+    /// Native Auflösung in Pixeln
+    pub fn native_size(&self) -> Option<(u32, u32)> {
+        self.native_mode().map(|m| (u32::from(m.x), u32::from(m.y)))
+    }
+
     pub fn disabled(&self) -> bool {
         self.disabled
     }

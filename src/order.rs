@@ -32,11 +32,41 @@ fn state_path() -> PathBuf {
         .join("orders.toml")
 }
 
-fn load_state() -> OrderState {
-    std::fs::read_to_string(state_path())
+/// Fehlende Datei = leerer Zustand. None, wenn die Datei existiert, aber nicht
+/// lesbar ist: dann wird nie gespeichert, sonst gingen die anderen Einträge verloren.
+fn try_load_state() -> Option<OrderState> {
+    let path = state_path();
+    let content = match std::fs::read_to_string(&path) {
+        Ok(content) => content,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Some(OrderState::default()),
+        Err(e) => {
+            eprintln!(
+                "Warnung: {} nicht lesbar ({e}), es wird nichts gespeichert",
+                path.display()
+            );
+            return None;
+        }
+    };
+    toml::from_str(&content)
+        .map_err(|e| {
+            eprintln!(
+                "Warnung: {} fehlerhaft ({e}), es wird nichts gespeichert",
+                path.display()
+            );
+        })
         .ok()
-        .and_then(|content| toml::from_str(&content).ok())
-        .unwrap_or_default()
+}
+
+fn load_state() -> OrderState {
+    try_load_state().unwrap_or_default()
+}
+
+/// Lädt, ändert und speichert den Zustand; bei kaputter Datei passiert nichts.
+fn update_state(f: impl FnOnce(&mut OrderState)) {
+    if let Some(mut state) = try_load_state() {
+        f(&mut state);
+        save_state(&state);
+    }
 }
 
 fn save_state(state: &OrderState) {
@@ -91,37 +121,48 @@ pub fn stored_scale(monitor: &Monitor) -> Option<Scale> {
         .map(|&v| Scale::from_f64(v))
 }
 
-/// Scale, mit dem der Monitor betrieben wird: der gespeicherte, wenn er zur
-/// nativen Auflösung passt, sonst der automatische.
-pub fn effective_scale(monitor: &Monitor) -> Scale {
+/// Alle Monitore außer dem ersten Laptop-Panel (wie in `switch_to_multi`):
+/// darauf beziehen sich `orders`, `laptop_positions` und `alignments`.
+pub fn externals_of<'a>(monitors: impl IntoIterator<Item = &'a Monitor>) -> Vec<Monitor> {
+    let mut laptop_seen = false;
+    monitors
+        .into_iter()
+        .filter(|m| !(m.is_laptop() && !std::mem::replace(&mut laptop_seen, true)))
+        .cloned()
+        .collect()
+}
+
+/// Gespeicherter Scale -> verwendeter Scale. Der gespeicherte gilt nur, wenn er
+/// zwischen 1 und 3 liegt und zur nativen Auflösung passt, sonst der automatische.
+/// Das `bool` sagt, ob ein gespeicherter Wert verworfen wurde.
+pub fn resolve_scale(monitor: &Monitor, stored: Option<Scale>) -> (Scale, bool) {
     let auto = auto_scale(monitor);
-    let Some(mode) = monitor.native_mode() else {
-        return auto;
-    };
-    stored_scale(monitor)
-        .filter(|s| s.is_valid(u32::from(mode.x), u32::from(mode.y)))
-        .unwrap_or(auto)
+    match (stored, monitor.native_size()) {
+        (Some(s), Some((w, h))) if !((120..=360).contains(&s.0) && s.is_valid(w, h)) => {
+            (auto, true)
+        }
+        (Some(s), Some(_)) => (s, false),
+        _ => (auto, false),
+    }
+}
+
+/// Scale, mit dem der Monitor betrieben wird.
+pub fn effective_scale(monitor: &Monitor) -> Scale {
+    resolve_scale(monitor, stored_scale(monitor)).0
 }
 
 /// Speichert den Scale eines Monitors. Entspricht er dem automatischen Wert,
 /// wird der Eintrag stattdessen gelöscht.
 pub fn set_scale(monitor: &Monitor, scale: Scale) {
-    if scale == auto_scale(monitor) {
-        return clear_scale(monitor);
-    }
-    let mut state = load_state();
-    state
-        .scales
-        .insert(monitor.identity().to_owned(), scale.as_f64());
-    save_state(&state);
-}
-
-/// Löscht den gespeicherten Scale, danach gilt wieder der automatische.
-pub fn clear_scale(monitor: &Monitor) {
-    let mut state = load_state();
-    if state.scales.remove(monitor.identity()).is_some() {
-        save_state(&state);
-    }
+    update_state(|state| {
+        if scale == auto_scale(monitor) {
+            state.scales.remove(monitor.identity());
+        } else {
+            state
+                .scales
+                .insert(monitor.identity().to_owned(), scale.as_f64());
+        }
+    });
 }
 
 /// Gespeicherte Ausrichtung für diese externen Monitore (Standard: oben bündig).
@@ -135,9 +176,9 @@ pub fn stored_alignment(externals: &[Monitor]) -> Alignment {
 
 /// Speichert die Ausrichtung für diese externen Monitore.
 pub fn save_alignment(externals: &[Monitor], alignment: Alignment) {
-    let mut state = load_state();
-    state.alignments.insert(key(externals), alignment);
-    save_state(&state);
+    update_state(|state| {
+        state.alignments.insert(key(externals), alignment);
+    });
 }
 
 /// Gespeicherte Stelle des Laptops für diese externen Monitore.
@@ -156,12 +197,12 @@ pub fn save_order(sorted_externals: &[&Monitor], perm: &[usize], laptop_position
         .position(|p| p == perm)
         .expect("perm must be a permutation of the externals");
     let key = key(sorted_externals.iter().copied());
-    let mut state = load_state();
-    state.orders.insert(key.clone(), index);
-    if let Some(laptop_position) = laptop_position {
-        state.laptop_positions.insert(key, laptop_position);
-    }
-    save_state(&state);
+    update_state(|state| {
+        state.orders.insert(key.clone(), index);
+        if let Some(laptop_position) = laptop_position {
+            state.laptop_positions.insert(key, laptop_position);
+        }
+    });
 }
 
 /// Ist die Permutation `perm` (über die sortierten `monitors`) gerade
@@ -187,7 +228,9 @@ pub fn apply_stored_order(mut monitors: Vec<Monitor>, step: isize, reversed: boo
     sort_externals(&mut monitors);
 
     let perms = plain_changes(monitors.len());
-    let mut state = load_state();
+    let loaded = try_load_state();
+    let can_save = loaded.is_some();
+    let mut state = loaded.unwrap_or_default();
     let key = key(&monitors);
     let current = state.orders.get(&key).copied().unwrap_or(0);
     let current = current % perms.len();
@@ -198,7 +241,7 @@ pub fn apply_stored_order(mut monitors: Vec<Monitor>, step: isize, reversed: boo
     };
     let index = (current as isize + step).rem_euclid(perms.len() as isize) as usize;
 
-    if step != 0 {
+    if step != 0 && can_save {
         state.orders.insert(key, index);
         save_state(&state);
     }
@@ -229,6 +272,38 @@ pub fn apply_stored_order(mut monitors: Vec<Monitor>, step: isize, reversed: boo
 mod tests {
     use super::*;
     use std::collections::BTreeSet;
+
+    #[test]
+    fn externals_skip_only_first_laptop_panel() {
+        let monitors = crate::parsing::parse_monitors(
+            "Monitor eDP-1 (ID 0):\n\t1920x1080@60.0 at 0x0\nMonitor eDP-2 (ID 1):\n\t1920x1080@60.0 at 0x0\nMonitor DP-1 (ID 2):\n\t1920x1080@60.0 at 0x0",
+        );
+        let names: Vec<_> = externals_of(&monitors)
+            .iter()
+            .map(|m| m.name().to_owned())
+            .collect();
+        assert_eq!(names, ["eDP-2", "DP-1"]);
+    }
+
+    #[test]
+    fn stored_scale_outside_range_is_rejected() {
+        let monitors = crate::parsing::parse_monitors(
+            "Monitor DP-1 (ID 0):\n\t3840x2160@60.0 at 0x0\n\tavailableModes: 3840x2160@60.00Hz",
+        );
+        assert_eq!(
+            resolve_scale(&monitors[0], Some(Scale(240))),
+            (Scale(240), false)
+        );
+        assert_eq!(
+            resolve_scale(&monitors[0], Some(Scale(60))),
+            (Scale::ONE, true)
+        );
+        assert_eq!(
+            resolve_scale(&monitors[0], Some(Scale(480))),
+            (Scale::ONE, true)
+        );
+        assert_eq!(resolve_scale(&monitors[0], None), (Scale::ONE, false));
+    }
 
     #[test]
     fn detects_currently_shown_order() {

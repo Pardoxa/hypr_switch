@@ -51,9 +51,7 @@ impl Entry {
 
     /// Native Auflösung in Pixeln
     fn native_size(&self) -> (u32, u32) {
-        self.monitor
-            .native_mode()
-            .map_or((1920, 1080), |m| (u32::from(m.x), u32::from(m.y)))
+        self.monitor.native_size().unwrap_or((1920, 1080))
     }
 
     /// Größe auf dem Bildschirm in logischen Pixeln (mit dem gewählten Scale)
@@ -111,12 +109,7 @@ pub fn run(config: &Config, reverse: bool, direction: Option<Direction>) {
     let start_order = (!all_configured(&monitors, &configured))
         .then(|| crate::switch_to_multi(config, reverse, direction, 0));
 
-    let externals: Vec<Monitor> = monitors
-        .iter()
-        .filter(|m| !m.is_laptop())
-        .cloned()
-        .collect();
-    let alignment = order::stored_alignment(&externals);
+    let alignment = order::stored_alignment(&order::externals_of(&monitors));
     let mut app = App::new(
         monitors,
         start_order.as_deref(),
@@ -178,20 +171,12 @@ impl App {
 
         let mut mismatch = Vec::new();
         let mut entry = |label: char, monitor: Monitor| {
-            let auto = auto_scale(&monitor);
-            let (w, h) = monitor
-                .native_mode()
-                .map_or((1920, 1080), |m| (u32::from(m.x), u32::from(m.y)));
-            let scale = match stored_scale(&monitor) {
-                Some(s) if s.is_valid(w, h) => s,
-                Some(_) => {
-                    mismatch.push(format!(
-                        "Gespeicherter Scale für {label} passt nicht zur Auflösung, nehme auto ({auto})"
-                    ));
-                    auto
-                }
-                None => auto,
-            };
+            let (scale, rejected) = order::resolve_scale(&monitor, stored_scale(&monitor));
+            if rejected {
+                mismatch.push(format!(
+                    "Gespeicherter Scale für {label} passt nicht zur Auflösung, nehme auto ({scale})"
+                ));
+            }
             Entry {
                 label,
                 monitor,
@@ -743,7 +728,8 @@ impl App {
         // Ohne Laptop-Bildschirm die gespeicherte Laptop-Stelle nicht überschreiben
         order::save_order(&sorted_externals, &perm, laptop_position);
         // Scales nur als Abweichung vom automatischen Wert (set_scale löscht sonst)
-        for e in &self.entries {
+        // und nur für geänderte, damit ein gerade unpassender gespeicherter Wert bleibt
+        for e in self.entries.iter().filter(|e| e.scale != e.initial_scale) {
             order::set_scale(&e.monitor, e.scale);
         }
         let externals: Vec<Monitor> = sorted_externals.iter().map(|m| (*m).clone()).collect();

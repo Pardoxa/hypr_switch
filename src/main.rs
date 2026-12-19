@@ -194,12 +194,7 @@ pub fn laptop_should_be_off(laptop: &Monitor, any_external: bool) -> bool {
 /// all_monitors: Monitors in order from left to right.
 /// main_monitors: Which of the monitors are main monitors?
 pub fn write_monitor_configs(all_monitors: &mut [(Monitor, MonitorType)], config: &Config) {
-    let externals: Vec<Monitor> = all_monitors
-        .iter()
-        .map(|(m, _)| m)
-        .filter(|m| !m.is_laptop())
-        .cloned()
-        .collect();
+    let externals = order::externals_of(all_monitors.iter().map(|(m, _)| m));
     let alignment = order::stored_alignment(&externals);
     write_monitor_configs_with(all_monitors, config, alignment, order::effective_scale);
 }
@@ -245,8 +240,8 @@ fn render_monitor_configs(
     let mut offset = 0;
     // Größte logische Höhe der eingeschalteten Monitore (für die Ausrichtung)
     let logical_size = |monitor: &Monitor| {
-        let mode = monitor.native_mode().expect("monitor has modes");
-        scale_of(monitor).logical(u32::from(mode.x), u32::from(mode.y))
+        let (w, h) = monitor.native_size().expect("monitor has modes");
+        scale_of(monitor).logical(w, h)
     };
     let max_height = all_monitors
         .iter()
